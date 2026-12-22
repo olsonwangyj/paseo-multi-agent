@@ -6,20 +6,37 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
 
 **Switching Devices:** Open the same Paseo conversation from another device — the task continues running on its original host. Google's [ACP session spec](https://antigravity.google/docs/ide/extensions/acp/#sessions) cannot directly resume sessions created inside the native Antigravity App or IDE; carry over goals, decisions, and open items into a new Paseo thread for existing projects.
 
+> **Live Progress Tracker:** See [docs/tasks/dual-machine-todo.md](tasks/dual-machine-todo.md) for host-by-host progress and next steps (last updated `2026-12-23`).
+
 ## 1. Connect Both Machines
 
 - [ ] Install [Paseo Desktop](https://paseo.sh/docs/installation) on both computers (bundles the background daemon and `paseo` CLI). Label them `mac` and `rog`. Keep both plugged in, online, and awake during testing.
+  - [x] `mac`: Paseo Desktop + CLI `0.22.3` installed and running.
+  - [ ] `rog`: Pending.
 - [ ] Install and sign in to `agy` (1.5.1+), `claude`, `codex`, and optionally `copilot` on each host. Run a short test prompt on each CLI to verify active subscription billing. Confirm `ANTHROPIC_API_KEY` is not unintentionally set in the Claude Code environment (never paste secrets into chats).
+  - [x] `mac`: `agy` (`1.6.1`), `claude` (`2.1.355`), `codex` (`0.179.0`), and `copilot` (`1.0.129`) installed and reported `available` in Paseo; `ANTHROPIC_API_KEY` is unset.
+  - [ ] `mac`: Run individual CLI subscription smoke prompts on `claude`, `codex`, and `copilot` (Antigravity verified live).
+  - [ ] `rog`: Pending.
 - [ ] Pick **one** environment on Windows for Phase 1: either run everything (repos, CLIs, sign-in, and Paseo daemon) inside **WSL2** and connect the Windows desktop UI to it, or run everything natively on **Windows**. Do not run two Paseo daemons simultaneously across Windows and WSL2.
 - [ ] Independently `git clone` the same test repository on both machines and fetch remote tracking branches. Record each host's repo path, default branch, and base commit SHA. Never sync live `.git` directories with cloud drives or Syncthing.
+  - [x] `mac`: `paseo-multi-agent` cloned on `main` @ `8f6f242`. (Note: SSH port 22 is blocked under proxy TUN; use HTTPS via `gh auth` or configure SSH port 443.)
+  - [ ] `rog`: Pending.
 - [ ] Configure remote access and security on both daemons:
   - Keep daemon password protection and `requireProtectedSecurity` enabled.
   - Enable **Paseo end-to-end encrypted Relay** (`paseo daemon config set daemon.relay.enabled true`) — works cleanly alongside local proxy TUN modes and mobile VPN apps.
   - Optionally enable **Tailscale** direct access if it does not conflict with your proxy/VPN setup.
   - Issue per-device pairing invitations via `paseo pair`; never commit pairing links into Git or paste them into task logs.
+  - [x] `mac`: `daemon.relay.enabled = true` verified; live Relay connection active.
+  - [ ] `mac`: Confirm daemon password & `requireProtectedSecurity` in Paseo settings.
+  - [ ] `rog`: Pending.
 - [ ] **Human-to-Host Access:** Add each desktop to the other desktop's Paseo UI, and add both desktops to Paseo Mobile. Test mobile access over cellular data.
+  - [x] `mac` <-> Paseo Mobile: Live mobile control verified.
+  - [ ] `mac` <-> `rog`, `rog` <-> Paseo Mobile, and cellular data test: Pending.
 - [ ] **Agent-to-Host Access:** Confirm `paseo` runs in the terminal on both hosts. Run `paseo host add` on Mac to register ROG, and run `paseo host add` on ROG to register Mac (adding hosts in the desktop UI does not replace bidirectional daemon registration). Verify with `paseo host ls` on both hosts.
 - [ ] Confirm built-in tools and orchestration are enabled on both hosts (`daemon.tools.enabled = true`, `daemon.tools.groups.orchestration = true`). Create an orchestrator Agent Profile using Antigravity + an available Gemini model + `Default` approval mode, and attach [prompts/orchestrator-system-prompt.txt](../prompts/orchestrator-system-prompt.txt) as the system prompt (or send it as the opening message if your UI build does not expose a system prompt field).
+  - [x] `mac`: `daemon.tools.enabled = true` and `daemon.tools.groups.orchestration = true` verified.
+  - [ ] `mac`: Create Orchestrator Agent Profile (`0` profiles currently configured).
+  - [ ] `rog`: Pending.
 
 ## 2. Verify Bidirectional Cross-Host Dispatch
 
