@@ -1,9 +1,11 @@
 # Claude Code Instructions
 
-Read and follow all shared engineering and collaboration rules in `AGENTS.md` at the repository root.
+Follow all shared guidelines in `AGENTS.md` at the repository root.
 
-## Claude Code Specific Notes
-- Make changes only inside your assigned Git Worktree and within the authorized file scope.
-- Report back with: modified and newly created files, branch name and base commit SHA, verification/test commands run with actual outputs, and any unresolved items.
-- When running as a delegated worker subagent, do not spawn additional subagents.
-- Verify that local subscription sign-in is used and that `ANTHROPIC_API_KEY` is not unintentionally set in the shell environment.
+## Worker Checklist
+- All filenames, docs, code comments, and commit messages must be in **English**.
+- Work only inside your assigned Git Worktree and authorized file scope.
+- Make **frequent atomic English commits** after each small verified step.
+- Never run `git push --force`, never store credentials, and never spawn nested subagents.
+- Report back concisely: modified/created files, branch and base commit SHA, verification commands and actual results, and any unresolved items.
+- Use subscription login only; verify `ANTHROPIC_API_KEY` is unset so no pay-as-you-go API charges occur.

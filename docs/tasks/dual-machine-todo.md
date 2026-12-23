@@ -27,7 +27,7 @@
 - [x] Verify **Mac <-> Paseo Mobile** live control (currently verified in this session).
 - [x] Verify daemon password protection & `requireProtectedSecurity` in Paseo Desktop security settings (verified live during ROG -> Mac protected relay handshake).
 - [ ] Run a quick subscription smoke prompt on `claude`, `codex`, and `copilot` CLIs individually (Antigravity verified live).
-- [ ] Create the **Orchestrator Agent Profile** on Mac (`list_profiles` currently returns `0` profiles): Antigravity + Gemini model + `Default` approval mode + [prompts/orchestrator-system-prompt.txt](../../prompts/orchestrator-system-prompt.txt).
+- [x] Create the **Orchestrator Agent Profile** on Mac (`daemon.agentProfiles` configured with `orchestrator`, `architect-codex`, `deep-carbon`, `fast-helium`, `opus-3p`, and `claude-bypass`, all defaulting to full-access/bypass modes with [prompts/orchestrator-system-prompt.txt](../../prompts/orchestrator-system-prompt.txt)).
 - [ ] Test **Paseo Mobile** access over cellular data (off Wi-Fi).
 - [x] Fix GitHub Git transport on Mac under proxy TUN mode (configured `Host github.com` in `~/.ssh/config` to use `ssh.github.com:443`).
 
@@ -67,4 +67,5 @@
 
 ## 4. Follow-Up Automation
 
-- [ ] Implement `scripts/check-quota.*` using `paseo usage --json` per [.agents/rules/quota-routing.md](../../.agents/rules/quota-routing.md) once dual-machine orchestration is validated.
+- [x] Implement `scripts/quota_router.py` using `paseo usage --json` + automatic `claude auth status` login detection per [.agents/rules/quota-routing.md](../../.agents/rules/quota-routing.md) (4-tier abundance/headroom watermarks, P0-P3 role routing, Copilot excluded from auto-routing).
+- [x] Add `.agents/skills/expert-council/SKILL.md` for manual-trigger 3-round multi-model blind debate & convergence.

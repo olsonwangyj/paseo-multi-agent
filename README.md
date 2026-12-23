@@ -1,54 +1,53 @@
 # Paseo Multi-Agent Workspace
 
-Shared rules, prompts, checklists, and orchestration configuration for running multiple AI coding agents across a dual-machine setup (**macOS + Windows / WSL2**) powered by **Paseo** and **Git Worktrees**.
+Shared rules, prompts, skills, quota routing, and checklists for running multiple AI coding agents across a dual-machine setup (**macOS + Windows**) powered by **Paseo** and **Git Worktrees**.
 
-## Supported Providers
-- **Antigravity (`agy`)** — Orchestration (Gemini models), planning, requirements, and acceptance verification
-- **Codex (`codex`)** — Architecture design, technical review, and scoped implementation
-- **Claude Code (`claude`)** — Core feature implementation, debugging, and test fixing
-- **GitHub Copilot (`copilot`)** — Additional parallel capacity (unit tests, scaffolding, and quota overflow)
+## Active Providers & Roles
+- **Antigravity (`agy`)** — Primary orchestrator (`gemini-4-neon`), fast simple coding (`gemini-helium`), deep long-form work (`gemini-4-carbon`), plus built-in 3p pool (`claude-opus-5-5`)
+- **Codex (`codex`)** — P0 architecture design (`gpt-6.3-astra`) and Expert Council panelist
+- **Claude Code (`claude`)** — Auto-detected via `claude auth status`; unlocks `claude-fable-5-2` (P0 architecture) and `claude-opus-5-6` (P1/P2) automatically once signed in
+- **GitHub Copilot (`copilot`)** — Installed as an optional manual tool (excluded from automated dispatch)
 
-All providers reuse existing local CLI subscriptions — no separate API billing required.
+All providers reuse local CLI subscriptions — no pay-as-you-go API fallback.
 
 ## Repository Layout
 
 ```text
 paseo-multi-agent/
-├── AGENTS.md                           # Shared rules for all agents
-├── CLAUDE.md                           # Claude Code entry rules (references AGENTS.md)
+├── AGENTS.md                           # Shared rules, two-track workflow & English policy
+├── CLAUDE.md                           # Claude Code worker instructions
 ├── .agents/
 │   ├── rules/
-│   │   └── quota-routing.md            # Draft quota-aware dispatch & fallback policy
-│   └── skills/                         # Reusable workflow skills
+│   │   └── quota-routing.md            # Importance-tiered & abundance-aware routing policy
+│   └── skills/
+│       └── expert-council/
+│           └── SKILL.md                # 3-round blind multi-model debate & convergence skill
 ├── prompts/
-│   └── orchestrator-system-prompt.txt  # System prompt for the Paseo orchestrator agent
-├── docs/
-│   ├── dual-machine-checklist.md       # Setup, bidirectional dispatch, and trial runbook
-│   ├── requirements/                   # Requirement specs
-│   ├── architecture/                   # Architecture proposals
-│   ├── tasks/                          # Task cards and execution notes
-│   └── acceptance/                     # Acceptance verification reports
-└── scripts/                            # Cross-machine helper scripts
+│   └── orchestrator-system-prompt.txt  # Concise system prompt for Paseo orchestrator
+├── scripts/
+│   └── quota_router.py                 # Live quota & login-aware model picker CLI
+└── docs/
+    ├── dual-machine-checklist.md       # Setup, bidirectional dispatch, and trial runbook
+    └── tasks/
+        └── dual-machine-todo.md        # Live dual-machine progress tracker
+```
+
+## Quick Commands
+
+```bash
+# Check live quota pools, watermarks, and standalone Claude login detection
+python3 scripts/quota_router.py --status
+
+# Pick optimal provider/model for a task role (one-line output for orchestrator)
+python3 scripts/quota_router.py --role architecture
+python3 scripts/quota_router.py --role hard-dev
+python3 scripts/quota_router.py --role feature
+python3 scripts/quota_router.py --role simple-dev
+python3 scripts/quota_router.py --role council
 ```
 
 ## Multi-Machine Sync Principles
 
-- **Synced via this repository (Private)**: Prompts, shared rules, skills, docs, non-secret `paseo.json` templates, and helper scripts.
-- **Kept strictly local on each machine**: Installed binaries (`paseo`, `agy`, `claude`, `codex`, `copilot`), account sign-in credentials, device pairing tokens, daemon passwords, local session databases, and machine-specific absolute paths.
-- **Application code repositories**: Clone each project independently on Mac and Windows/WSL2. Use **Git Worktrees**, feature branches, and pull requests to exchange work. Never sync live `.git` working directories with cloud drives or Syncthing.
-
-## Quickstart for Adding a New Machine
-
-1. Install **Paseo Desktop** (includes the local daemon and `paseo` CLI).
-2. Install and sign in to your local CLIs: `agy` (1.5.1+), `claude`, `codex`, and optionally `copilot`.
-   - Confirm `ANTHROPIC_API_KEY` is not accidentally set in your shell environment if you intend to use a Claude subscription.
-3. Enable remote access and built-in orchestration:
-   ```bash
-   paseo daemon config set daemon.relay.enabled true
-   paseo daemon config set daemon.tools.enabled true
-   paseo daemon config set daemon.tools.groups.orchestration true
-   paseo reload
-   ```
-   *(Optionally enable Tailscale direct connections in Paseo if your network/proxy setup allows it.)*
-4. Pair your devices with `paseo pair` and register peer daemons bidirectionally using `paseo host add`.
-5. Follow [docs/dual-machine-checklist.md](docs/dual-machine-checklist.md) to verify cross-machine dispatch.
+- **Synced via this repository (English-only)**: Prompts, shared rules, skills, scripts, docs, and checklists.
+- **Kept strictly local on each machine**: Installed binaries, account sign-in credentials, device pairing tokens, daemon passwords, local session databases, and host-specific absolute paths.
+- **Application repositories**: Clone independently on Mac and Windows; collaborate via Git Worktrees, frequent atomic commits, branches, and PRs. Never sync live `.git` directories with cloud drives or Syncthing.
