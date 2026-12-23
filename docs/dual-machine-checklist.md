@@ -21,7 +21,7 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
 - [x] Pick **one** environment on Windows for Phase 1: either run everything (repos, CLIs, sign-in, and Paseo daemon) inside **WSL2** and connect the Windows desktop UI to it, or run everything natively on **Windows**. Do not run two Paseo daemons simultaneously across Windows and WSL2.
   - [x] `rog`: Native Windows selected (WSL2 stopped; single Paseo daemon).
 - [x] Independently `git clone` the same test repository on both machines and fetch remote tracking branches. Record each host's repo path, default branch, and base commit SHA. Never sync live `.git` directories with cloud drives or Syncthing.
-  - [x] `mac`: `paseo-multi-agent` cloned on `main` @ `8f6f242`. (Note: SSH port 22 is blocked under proxy TUN; use HTTPS via `gh auth` or configure SSH port 443.)
+  - [x] `mac`: `paseo-multi-agent` cloned on `main` (synced to `7b28173`; configured SSH `github.com` over `ssh.github.com:443` so `git pull`/`push` works cleanly under proxy TUN).
   - [x] `rog`: `paseo-multi-agent` cloned via HTTPS on `main`, synced to `34d097b`, and registered as a Paseo project.
 - [x] Configure remote access and security on both daemons:
   - Keep daemon password protection and `requireProtectedSecurity` enabled.
@@ -34,9 +34,9 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
   - [x] `mac` <-> Paseo Mobile: Live mobile control verified.
   - [x] `rog`: Paired with Paseo Mobile / UI.
   - [ ] Cellular data test & full desktop UI cross-check: Pending.
-- [ ] **Agent-to-Host Access:** Confirm `paseo` runs in the terminal on both hosts. Run `paseo host add` on Mac to register ROG, and run `paseo host add` on ROG to register Mac (adding hosts in the desktop UI does not replace bidirectional daemon registration). Verify with `paseo host ls` on both hosts.
+- [x] **Agent-to-Host Access:** Confirm `paseo` runs in the terminal on both hosts. Run `paseo host add` on Mac to register ROG, and run `paseo host add` on ROG to register Mac (adding hosts in the desktop UI does not replace bidirectional daemon registration). Verify with `paseo host ls` on both hosts.
   - [x] `rog` -> `mac`: Registered as `mac` via `relay://` URI with password and verified `online` (`0.22.3`, full permissions).
-  - [ ] `mac` -> `rog`: Pending (`paseo host add --label rog` on Mac and verify `online`).
+  - [x] `mac` -> `rog`: Registered as `rog` via protected `relay://` link and verified `online` on Mac (`0.22.3`, full permissions including `workspace.read`, `workspace.write`, `workspace.manage`; `error: null`).
 - [ ] Confirm built-in tools and orchestration are enabled on both hosts (`daemon.tools.enabled = true`, `daemon.tools.groups.orchestration = true`). Create an orchestrator Agent Profile using Antigravity + an available Gemini model + `Default` approval mode, and attach [prompts/orchestrator-system-prompt.txt](../prompts/orchestrator-system-prompt.txt) as the system prompt (or send it as the opening message if your UI build does not expose a system prompt field).
   - [x] `mac`: `daemon.tools.enabled = true` and `daemon.tools.groups.orchestration = true` verified.
   - [x] `rog`: `daemon.tools.enabled = true` and `daemon.tools.groups.orchestration = true` verified.

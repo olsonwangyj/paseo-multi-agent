@@ -1,14 +1,14 @@
 # Dual-Machine Setup & Mobile Control TODO
 
-> Last updated: 2026-12-23 (updated on ROG host after completing native Windows setup & ROG -> Mac relay link)  
+> Last updated: 2026-12-23 (updated on Mac host after verifying Mac -> ROG protected relay link online)  
 > Reference runbook: [docs/dual-machine-checklist.md](../dual-machine-checklist.md)  
-> Base commit: `main` @ `34d097b`
+> Base commit: `main` @ `7b28173`
 
 ## Current Status Summary
 
-- **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, protected Relay + daemon password are verified live, and live control from **Paseo Mobile** is verified.
+- **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, protected Relay + daemon password are verified live, **Mac -> ROG** connected host is **`online`** (`0.22.3`, full permissions including `workspace.read/write/manage`), and live control from **Paseo Mobile** is verified.
 - **Windows / ROG host (`rog`)**: Native Windows setup is complete (`paseo 0.22.3`, `agy 1.6.2`, `claude 2.1.352`, `codex 0.169.0`, `copilot 1.0.129`), Relay + built-in tools + orchestration are enabled, `paseo-multi-agent` is cloned & registered as a Paseo project, and **ROG -> Mac** connected host is **`online`** with full permissions. *(Note: Claude subscription login is intentionally deferred until subscribing in Singapore — strictly subscription-only, zero API keys.)*
-- **Next milestone**: Complete reverse **Mac -> ROG** `paseo host add`, create Orchestrator Agent Profiles on both hosts, and run bidirectional dispatch + E2E trial.
+- **Next milestone**: Bidirectional **Mac <-> ROG** daemon links are both **`online`**. Next up: create Orchestrator Agent Profiles on both hosts, then run Section 2 bidirectional subagent dispatch checks + E2E trial.
 
 ---
 
@@ -21,7 +21,7 @@
   - `codex` `0.179.0` (`codex` provider: `available`)
   - `copilot` `1.0.129` (`copilot` provider: `available`)
 - [x] Confirm `ANTHROPIC_API_KEY` is unset in the shell environment (uses subscription auth, not API billing).
-- [x] Clone `paseo-multi-agent` repository on Mac (`main` @ `8f6f242`).
+- [x] Clone `paseo-multi-agent` repository on Mac (`main`, synced to `7b28173` via `ssh.github.com:443`).
 - [x] Enable Paseo Relay (`daemon.relay.enabled = true`).
 - [x] Enable built-in tools & orchestration (`daemon.tools.enabled = true`, `daemon.tools.groups.orchestration = true`).
 - [x] Verify **Mac <-> Paseo Mobile** live control (currently verified in this session).
@@ -29,7 +29,7 @@
 - [ ] Run a quick subscription smoke prompt on `claude`, `codex`, and `copilot` CLIs individually (Antigravity verified live).
 - [ ] Create the **Orchestrator Agent Profile** on Mac (`list_profiles` currently returns `0` profiles): Antigravity + Gemini model + `Default` approval mode + [prompts/orchestrator-system-prompt.txt](../../prompts/orchestrator-system-prompt.txt).
 - [ ] Test **Paseo Mobile** access over cellular data (off Wi-Fi).
-- [ ] Fix GitHub Git transport on Mac under proxy TUN mode (port `22` to `github.com` is closed by TUN; configure SSH over `ssh.github.com:443` or switch `origin` to HTTPS with `gh auth`).
+- [x] Fix GitHub Git transport on Mac under proxy TUN mode (configured `Host github.com` in `~/.ssh/config` to use `ssh.github.com:443`).
 
 ---
 
@@ -46,9 +46,9 @@
 - [x] Enable Relay (`daemon.relay.enabled = true`, `requireProtectedSecurity = true`), built-in tools (`daemon.tools.enabled = true`), and orchestration (`daemon.tools.groups.orchestration = true`) on ROG.
 - [ ] Create the matching **Orchestrator Agent Profile** on ROG.
 - [ ] **Human-to-Host Access**: ROG paired with Paseo Mobile / UI; verify cellular data test & full desktop UI cross-check.
-- [ ] **Agent-to-Host Access**:
+- [x] **Agent-to-Host Access**:
   - [x] **ROG -> Mac**: Registered as `mac` via `relay://` URI with password (bypassing Windows `paseo.cmd` `&` splitting) and verified **`online`** (`0.22.3`, full permissions).
-  - [ ] **Mac -> ROG**: Run `paseo host add --label rog` on Mac and confirm `online` in `paseo host ls` / `list_hosts`.
+  - [x] **Mac -> ROG**: Registered as `rog` via protected `relay://` link and verified **`online`** on Mac (`paseo host ls` / `inspect`: `0.22.3`, full permissions including `workspace.read/write/manage`, `error: null`).
 
 ---
 
