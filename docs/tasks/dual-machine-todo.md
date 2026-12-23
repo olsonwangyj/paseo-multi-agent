@@ -1,14 +1,14 @@
 # Dual-Machine Setup & Mobile Control TODO
 
-> Last updated: 2026-12-23 (updated via Paseo Mobile controlling Mac host)  
+> Last updated: 2026-12-23 (updated on ROG host after completing native Windows setup & ROG -> Mac relay link)  
 > Reference runbook: [docs/dual-machine-checklist.md](../dual-machine-checklist.md)  
-> Base commit: `main` @ `8f6f242`
+> Base commit: `main` @ `34d097b`
 
 ## Current Status Summary
 
-- **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, Relay is active, and live control from **Paseo Mobile** is verified.
-- **Windows / ROG host (`rog`)**: Not yet configured or registered (`paseo host ls` / `list_hosts` currently shows `0` remote hosts).
-- **Next milestone**: Configure Mac orchestrator profile + fix GitHub Git transport under proxy TUN, then bring Windows/ROG online and complete bidirectional dispatch tests.
+- **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, protected Relay + daemon password are verified live, and live control from **Paseo Mobile** is verified.
+- **Windows / ROG host (`rog`)**: Native Windows setup is complete (`paseo 0.22.3`, `agy 1.6.2`, `claude 2.1.352`, `codex 0.169.0`, `copilot 1.0.129`), Relay + built-in tools + orchestration are enabled, `paseo-multi-agent` is cloned & registered as a Paseo project, and **ROG -> Mac** connected host is **`online`** with full permissions. *(Note: Claude subscription login is intentionally deferred until subscribing in Singapore — strictly subscription-only, zero API keys.)*
+- **Next milestone**: Complete reverse **Mac -> ROG** `paseo host add`, create Orchestrator Agent Profiles on both hosts, and run bidirectional dispatch + E2E trial.
 
 ---
 
@@ -25,7 +25,7 @@
 - [x] Enable Paseo Relay (`daemon.relay.enabled = true`).
 - [x] Enable built-in tools & orchestration (`daemon.tools.enabled = true`, `daemon.tools.groups.orchestration = true`).
 - [x] Verify **Mac <-> Paseo Mobile** live control (currently verified in this session).
-- [ ] Verify daemon password protection & `requireProtectedSecurity` in Paseo Desktop security settings.
+- [x] Verify daemon password protection & `requireProtectedSecurity` in Paseo Desktop security settings (verified live during ROG -> Mac protected relay handshake).
 - [ ] Run a quick subscription smoke prompt on `claude`, `codex`, and `copilot` CLIs individually (Antigravity verified live).
 - [ ] Create the **Orchestrator Agent Profile** on Mac (`list_profiles` currently returns `0` profiles): Antigravity + Gemini model + `Default` approval mode + [prompts/orchestrator-system-prompt.txt](../../prompts/orchestrator-system-prompt.txt).
 - [ ] Test **Paseo Mobile** access over cellular data (off Wi-Fi).
@@ -35,14 +35,20 @@
 
 ## 2. Windows / ROG Host Setup
 
-- [ ] Decide Phase 1 environment on ROG: **all inside WSL2** or **all native Windows** (do not run two Paseo daemons at once).
-- [ ] Install Paseo Desktop & CLI on ROG; keep plugged in, online, and awake for testing.
-- [ ] Install and sign in to `agy` (1.5.1+), `claude`, `codex`, and optionally `copilot` on ROG; confirm `ANTHROPIC_API_KEY` is unset.
-- [ ] Independently `git clone` `paseo-multi-agent` (and test repo) on ROG and sync to the same remote `main` commit.
-- [ ] Enable Relay, built-in tools, and orchestration on ROG (`daemon.relay.enabled`, `daemon.tools.enabled`, `daemon.tools.groups.orchestration`) and run `paseo reload`.
+- [x] Decide Phase 1 environment on ROG: **all native Windows** selected (WSL2 stopped; single desktop-managed Paseo daemon).
+- [x] Install Paseo Desktop & CLI (`paseo 0.22.3`) on ROG and confirm desktop-managed daemon is running.
+- [x] Install all 4 CLIs on ROG and confirm `ANTHROPIC_API_KEY` & `OPENAI_API_KEY` are unset:
+  - `agy` `1.6.2` (`antigravity` provider: `available`)
+  - `codex` `0.169.0` (`codex` provider: `available`)
+  - `claude` `2.1.352` (`claude` provider: `available`; subscription login deferred until Singapore — strictly subscription-only, no API billing)
+  - `copilot` `1.0.129` (installed; pending CLI login & Paseo Desktop restart to become `available`)
+- [x] Independently `git clone` `paseo-multi-agent` on ROG (via HTTPS), sync to `main`, and register as a Paseo project.
+- [x] Enable Relay (`daemon.relay.enabled = true`, `requireProtectedSecurity = true`), built-in tools (`daemon.tools.enabled = true`), and orchestration (`daemon.tools.groups.orchestration = true`) on ROG.
 - [ ] Create the matching **Orchestrator Agent Profile** on ROG.
-- [ ] **Human-to-Host Access**: Pair ROG into Mac's Paseo UI, Mac into ROG's Paseo UI, and ROG into Paseo Mobile (`paseo pair`).
-- [ ] **Agent-to-Host Access**: Run bidirectional `paseo host add` (Mac -> ROG and ROG -> Mac) and confirm both hosts appear in `paseo host ls` / `list_hosts`.
+- [ ] **Human-to-Host Access**: ROG paired with Paseo Mobile / UI; verify cellular data test & full desktop UI cross-check.
+- [ ] **Agent-to-Host Access**:
+  - [x] **ROG -> Mac**: Registered as `mac` via `relay://` URI with password (bypassing Windows `paseo.cmd` `&` splitting) and verified **`online`** (`0.22.3`, full permissions).
+  - [ ] **Mac -> ROG**: Run `paseo host add --label rog` on Mac and confirm `online` in `paseo host ls` / `list_hosts`.
 
 ---
 
