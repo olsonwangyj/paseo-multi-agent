@@ -1,1 +1,3 @@
 node_modules/
+!/server/security/secrets.ts
+!/scripts/setup-secrets.mjs
