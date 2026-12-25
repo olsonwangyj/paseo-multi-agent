@@ -45,8 +45,11 @@ paseo-multi-agent/
 Install `quota-router` globally into `~/.paseo/bin` so it works from **any** repository directory, and sync `prompts/orchestrator-system-prompt.txt` into your local Paseo `orchestrator` profile:
 
 ```bash
-# Install global `quota-router` command and sync Paseo's local orchestrator profile
+# macOS / Linux
 python3 scripts/install_global_router.py --sync-profile
+
+# Windows PowerShell
+python scripts/install_global_router.py --sync-profile
 ```
 
 ## Quick Commands

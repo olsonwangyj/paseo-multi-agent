@@ -5,8 +5,8 @@
 ## 0. Cross-Repository Invocation
 Check routing in this fallback order so new or empty workspaces never silently skip quota routing:
 1. Global CLI on `PATH`: `quota-router --role <role>`
-2. Global script path: `python3 ~/.paseo/bin/quota_router.py --role <role>`
-3. Repo-local script (when inside `paseo-multi-agent`): `python3 scripts/quota_router.py --role <role>`
+2. Global script path: `python ~/.paseo/bin/quota_router.py --role <role>` (Windows) or `python3 ~/.paseo/bin/quota_router.py --role <role>` (macOS/Linux)
+3. Repo-local script (when inside `paseo-multi-agent`): `python`/`python3` `scripts/quota_router.py --role <role>`
 4. Paseo MCP fallback: call `list_profiles` (returns live usage windows and all configured agent profiles directly without needing any local script path)
 
 ## 1. Core Principles

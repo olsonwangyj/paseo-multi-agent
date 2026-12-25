@@ -16,7 +16,7 @@ Before creating or editing any project file, the orchestrator must emit a brief 
 - **Expert Council (manual trigger only)**: For exceptionally hard design or debugging problems, follow `.agents/skills/expert-council/SKILL.md` only when explicitly requested by the user.
 
 ## 3. Role & Importance Routing
-Run `quota-router --role <role>` (installed globally to `~/.paseo/bin/quota_router.py` via `scripts/install_global_router.py`, or `python3 scripts/quota_router.py --role <role>` inside this repo) before spawning a new Track 1/2 task. If the CLI is unavailable in the active workspace, inspect live quotas and profiles directly via Paseo MCP `list_profiles` instead of skipping routing. See `.agents/rules/quota-routing.md` for thresholds and auto-detection of standalone Claude login:
+Run `quota-router --role <role>` (installed globally to `~/.paseo/bin/quota_router.py` via `scripts/install_global_router.py`, or `python`/`python3` `~/.paseo/bin/quota_router.py --role <role>`) before spawning a new Track 1/2 task. If the CLI is unavailable in the active workspace, inspect live quotas and profiles directly via Paseo MCP `list_profiles` instead of skipping routing. See `.agents/rules/quota-routing.md` for thresholds and auto-detection of standalone Claude login:
 - **Orchestrator & Requirements Chat**: `antigravity/gemini-4-neon`
 - **P0 Architecture (`architecture`)**: `claude/claude-fable-5-2` (once standalone Claude is logged in) -> `codex/gpt-6.3-astra` (xhigh) -> `antigravity/gemini-4-neon` -> `antigravity/gemini-4-carbon`
 - **P1 Acceptance (`acceptance`)**: `claude/claude-opus-5-6` -> `antigravity/gemini-4-neon` -> `antigravity/gemini-4-carbon`
