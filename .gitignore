@@ -21,6 +21,8 @@ logs/
 tmp/
 .cache/
 .worktrees/
+__pycache__/
+*.pyc
 
 # OS & editor junk
 .DS_Store

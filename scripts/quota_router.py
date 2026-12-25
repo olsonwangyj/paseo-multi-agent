@@ -131,6 +131,8 @@ def run_cmd(cmd: List[str], timeout: int = 15) -> Tuple[int, str, str]:
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             shell=False,
         )
@@ -167,9 +169,10 @@ def set_cooldown(pool: str, minutes: int) -> None:
 
 
 def detect_claude_login() -> bool:
-    if not shutil.which("claude"):
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
         return False
-    rc, out, err = run_cmd(["claude", "auth", "status"], timeout=10)
+    rc, out, err = run_cmd([claude_bin, "auth", "status"], timeout=10)
     text = (out or "") + "\n" + (err or "")
     try:
         start = text.find("{")
@@ -183,9 +186,10 @@ def detect_claude_login() -> bool:
 
 
 def fetch_paseo_usage(refresh: bool = False) -> List[Dict[str, Any]]:
-    if not shutil.which("paseo"):
+    paseo_bin = shutil.which("paseo")
+    if not paseo_bin:
         return []
-    cmd = ["paseo", "usage", "--json"]
+    cmd = [paseo_bin, "usage", "--json"]
     if refresh:
         cmd.insert(2, "--refresh")
     rc, out, _ = run_cmd(cmd, timeout=25 if refresh else 10)

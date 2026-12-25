@@ -6,7 +6,7 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
 
 **Switching Devices:** Open the same Paseo conversation from another device — the task continues running on its original host. Google's [ACP session spec](https://antigravity.google/docs/ide/extensions/acp/#sessions) cannot directly resume sessions created inside the native Antigravity App or IDE; carry over goals, decisions, and open items into a new Paseo thread for existing projects.
 
-> **Live Progress Tracker:** See [docs/tasks/dual-machine-todo.md](tasks/dual-machine-todo.md) for host-by-host progress and next steps (last updated `2026-12-23`).
+> **Live Progress Tracker:** See [docs/tasks/dual-machine-todo.md](tasks/dual-machine-todo.md) for host-by-host progress and next steps (last updated `2026-12-25`).
 
 ## 1. Connect Both Machines
 
@@ -16,13 +16,13 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
 - [ ] Install and sign in to `agy` (1.5.1+), `claude`, `codex`, and optionally `copilot` on each host. Run a short test prompt on each CLI to verify active subscription billing. Confirm `ANTHROPIC_API_KEY` is not unintentionally set in the Claude Code environment (never paste secrets into chats).
   - [x] `mac`: `agy` (`1.6.1`), `claude` (`2.1.355`), `codex` (`0.179.0`), and `copilot` (`1.0.129`) installed and reported `available` in Paseo; `ANTHROPIC_API_KEY` is unset.
   - [ ] `mac`: Run individual CLI subscription smoke prompts on `claude`, `codex`, and `copilot` (Antigravity verified live).
-  - [x] `rog`: `agy` (`1.6.2`), `codex` (`0.169.0`), `claude` (`2.1.352`), and `copilot` (`1.0.129`) installed; `antigravity`, `codex`, and `claude` reported `available` in Paseo; `ANTHROPIC_API_KEY` & `OPENAI_API_KEY` are unset.
-  - [ ] `rog`: Sign in to `copilot` and restart Paseo Desktop so `copilot` becomes `available`; sign in to `claude` after subscribing in Singapore (subscription-only, no API billing).
+  - [x] `rog`: `agy` (`1.6.2`), `codex` (`0.169.0`), `claude` (`2.1.352`), and `copilot` (`1.0.129`) installed and all 4 reported `available` in Paseo; `ANTHROPIC_API_KEY` & `OPENAI_API_KEY` are unset.
+  - [ ] `rog`: Sign in to `claude` after subscribing in Singapore (subscription-only, no API billing).
 - [x] Pick **one** environment on Windows for Phase 1: either run everything (repos, CLIs, sign-in, and Paseo daemon) inside **WSL2** and connect the Windows desktop UI to it, or run everything natively on **Windows**. Do not run two Paseo daemons simultaneously across Windows and WSL2.
   - [x] `rog`: Native Windows selected (WSL2 stopped; single Paseo daemon).
 - [x] Independently `git clone` the same test repository on both machines and fetch remote tracking branches. Record each host's repo path, default branch, and base commit SHA. Never sync live `.git` directories with cloud drives or Syncthing.
   - [x] `mac`: `paseo-multi-agent` cloned on `main` (synced to `7b28173`; configured SSH `github.com` over `ssh.github.com:443` so `git pull`/`push` works cleanly under proxy TUN).
-  - [x] `rog`: `paseo-multi-agent` cloned via HTTPS on `main`, synced to `34d097b`, and registered as a Paseo project.
+  - [x] `rog`: `paseo-multi-agent` cloned via HTTPS on `main`, synced to `38c4abd`, and registered as a Paseo project.
 - [x] Configure remote access and security on both daemons:
   - Keep daemon password protection and `requireProtectedSecurity` enabled.
   - Enable **Paseo end-to-end encrypted Relay** (`paseo daemon config set daemon.relay.enabled true`) — works cleanly alongside local proxy TUN modes and mobile VPN apps.
@@ -37,10 +37,10 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
 - [x] **Agent-to-Host Access:** Confirm `paseo` runs in the terminal on both hosts. Run `paseo host add` on Mac to register ROG, and run `paseo host add` on ROG to register Mac (adding hosts in the desktop UI does not replace bidirectional daemon registration). Verify with `paseo host ls` on both hosts.
   - [x] `rog` -> `mac`: Registered as `mac` via `relay://` URI with password and verified `online` (`0.22.3`, full permissions).
   - [x] `mac` -> `rog`: Registered as `rog` via protected `relay://` link and verified `online` on Mac (`0.22.3`, full permissions including `workspace.read`, `workspace.write`, `workspace.manage`; `error: null`).
-- [ ] Confirm built-in tools and orchestration are enabled on both hosts (`daemon.tools.enabled = true`, `daemon.tools.groups.orchestration = true`). Create an orchestrator Agent Profile using Antigravity + an available Gemini model + `Default` approval mode, and attach [prompts/orchestrator-system-prompt.txt](../prompts/orchestrator-system-prompt.txt) as the system prompt (or send it as the opening message if your UI build does not expose a system prompt field).
+- [x] Confirm built-in tools and orchestration are enabled on both hosts (`daemon.tools.enabled = true`, `daemon.tools.groups.orchestration = true`). Create an orchestrator Agent Profile using Antigravity + an available Gemini model + `Default` approval mode, and attach [prompts/orchestrator-system-prompt.txt](../prompts/orchestrator-system-prompt.txt) as the system prompt (or send it as the opening message if your UI build does not expose a system prompt field).
   - [x] `mac`: `daemon.tools.enabled = true` and `daemon.tools.groups.orchestration = true` verified.
   - [x] `rog`: `daemon.tools.enabled = true` and `daemon.tools.groups.orchestration = true` verified.
-  - [ ] `mac` & `rog`: Create Orchestrator Agent Profiles.
+  - [x] `mac` & `rog`: Orchestrator and specialist Agent Profiles (`orchestrator`, `architect-codex`, `deep-carbon`, `fast-helium`, `opus-3p`, `claude-bypass`) configured on both hosts.
 
 ## 2. Verify Bidirectional Cross-Host Dispatch
 

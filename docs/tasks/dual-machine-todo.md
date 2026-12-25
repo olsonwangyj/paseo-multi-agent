@@ -1,14 +1,14 @@
 # Dual-Machine Setup & Mobile Control TODO
 
-> Last updated: 2026-12-23 (updated on Mac host after verifying Mac -> ROG protected relay link online)  
+> Last updated: 2026-12-25 (updated on ROG host after syncing `main`, configuring ROG agent profiles, and verifying `quota_router.py` on Windows)  
 > Reference runbook: [docs/dual-machine-checklist.md](../dual-machine-checklist.md)  
-> Base commit: `main` @ `7b28173`
+> Base commit: `main` @ `38c4abd`
 
 ## Current Status Summary
 
-- **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, protected Relay + daemon password are verified live, **Mac -> ROG** connected host is **`online`** (`0.22.3`, full permissions including `workspace.read/write/manage`), and live control from **Paseo Mobile** is verified.
-- **Windows / ROG host (`rog`)**: Native Windows setup is complete (`paseo 0.22.3`, `agy 1.6.2`, `claude 2.1.352`, `codex 0.169.0`, `copilot 1.0.129`), Relay + built-in tools + orchestration are enabled, `paseo-multi-agent` is cloned & registered as a Paseo project, and **ROG -> Mac** connected host is **`online`** with full permissions. *(Note: Claude subscription login is intentionally deferred until subscribing in Singapore — strictly subscription-only, zero API keys.)*
-- **Next milestone**: Bidirectional **Mac <-> ROG** daemon links are both **`online`**. Next up: create Orchestrator Agent Profiles on both hosts, then run Section 2 bidirectional subagent dispatch checks + E2E trial.
+- **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, 6 Agent Profiles are configured, protected Relay + daemon password are verified live, **Mac -> ROG** connected host is **`online`** (`0.22.3`, full permissions including `workspace.read/write/manage`), and live control from **Paseo Mobile** is verified.
+- **Windows / ROG host (`rog`)**: Native Windows setup is complete (`paseo 0.22.3`, `agy 1.6.2`, `claude 2.1.352`, `codex 0.169.0`, `copilot 1.0.129` — all 4 providers reported `available`), Relay + built-in tools + orchestration + 6 matching Agent Profiles are enabled, `paseo-multi-agent` is synced on `main` and registered as a Paseo project, `scripts/quota_router.py` is verified on Windows, and **ROG -> Mac** connected host is configured with full permissions. *(Note: Claude subscription login is intentionally deferred until subscribing in Singapore — strictly subscription-only, zero API keys.)*
+- **Next milestone**: Both hosts have completed local setup and Agent Profiles. Next up (when both hosts are awake): run Section 2 bidirectional subagent dispatch checks, mobile cellular/handoff verification, Mac CLI smoke prompts, and the E2E trial.
 
 ---
 
@@ -41,10 +41,10 @@
   - `agy` `1.6.2` (`antigravity` provider: `available`)
   - `codex` `0.169.0` (`codex` provider: `available`)
   - `claude` `2.1.352` (`claude` provider: `available`; subscription login deferred until Singapore — strictly subscription-only, no API billing)
-  - `copilot` `1.0.129` (installed; pending CLI login & Paseo Desktop restart to become `available`)
+  - `copilot` `1.0.129` (`copilot` provider: `available`)
 - [x] Independently `git clone` `paseo-multi-agent` on ROG (via HTTPS), sync to `main`, and register as a Paseo project.
 - [x] Enable Relay (`daemon.relay.enabled = true`, `requireProtectedSecurity = true`), built-in tools (`daemon.tools.enabled = true`), and orchestration (`daemon.tools.groups.orchestration = true`) on ROG.
-- [ ] Create the matching **Orchestrator Agent Profile** on ROG.
+- [x] Create the matching **Orchestrator Agent Profile** on ROG (`daemon.agentProfiles` configured with `orchestrator`, `architect-codex`, `deep-carbon`, `fast-helium`, `opus-3p`, and `claude-bypass`, all defaulting to full-access/bypass modes with [prompts/orchestrator-system-prompt.txt](../../prompts/orchestrator-system-prompt.txt), live-reloaded and verified via `list_profiles`).
 - [ ] **Human-to-Host Access**: ROG paired with Paseo Mobile / UI; verify cellular data test & full desktop UI cross-check.
 - [x] **Agent-to-Host Access**:
   - [x] **ROG -> Mac**: Registered as `mac` via `relay://` URI with password (bypassing Windows `paseo.cmd` `&` splitting) and verified **`online`** (`0.22.3`, full permissions).
