@@ -211,7 +211,11 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
     setAckWarnings(false);
     setFallbackPrompt(null);
     setOperationId(generateClientUuidV4());
-    setResumeMode(item.hasBundle ? "full" : "conversation-only");
+    setResumeMode(
+      item.codeStatus === "exact" || item.codeStatus === "filtered"
+        ? "full"
+        : "conversation-only",
+    );
   };
 
   const inspected = inspectQuery.data;
@@ -357,6 +361,24 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
         </View>
       ))}
 
+      {/* List error state */}
+      {listQuery.error ? (
+        <View
+          style={{
+            padding: 12,
+            borderRadius: 6,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+            backgroundColor: theme.colors.surface1,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusDanger, fontSize: styles.sm }}>
+            Unable to load capsules:{" "}
+            {listQuery.error instanceof Error ? listQuery.error.message : "Storage error"}
+          </Text>
+        </View>
+      ) : null}
+
       {/* Capsule list */}
       {listQuery.isLoading ? (
         <Loading />
@@ -384,10 +406,8 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
             const isSelected = selected?.sessionId === item.sessionId;
             const tone = badgeColor(item.badgeStatus, theme);
             return (
-              <Pressable
+              <View
                 key={item.sessionId}
-                accessibilityRole="button"
-                onPress={() => selectCapsule(item)}
                 style={{
                   padding: 14,
                   borderRadius: 8,
@@ -397,42 +417,48 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
                   gap: 6,
                 }}
               >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => selectCapsule(item)}
+                  style={{ gap: 6 }}
                 >
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: styles.base,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {item.sourceHost} · {formatRelativeAge(item.capturedAt)} · gen {item.generation}
-                  </Text>
                   <View
                     style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 2,
-                      borderRadius: 10,
-                      borderWidth: 1,
-                      borderColor: tone,
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
                     }}
                   >
-                    <Text style={{ color: tone, fontSize: styles.sm, fontWeight: "600" }}>
-                      {badgeLabel(item.badgeStatus)}
+                    <Text
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: styles.base,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {item.sourceHost} · {formatRelativeAge(item.capturedAt)} · gen {item.generation}
                     </Text>
+                    <View
+                      style={{
+                        paddingHorizontal: 8,
+                        paddingVertical: 2,
+                        borderRadius: 10,
+                        borderWidth: 1,
+                        borderColor: tone,
+                      }}
+                    >
+                      <Text style={{ color: tone, fontSize: styles.sm, fontWeight: "600" }}>
+                        {badgeLabel(item.badgeStatus)}
+                      </Text>
+                    </View>
                   </View>
-                </View>
 
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.sm }}>
-                  Session {item.sessionId.slice(0, 8)} · State: {item.state} · Code: {item.codeStatus}
-                  {item.relation === "diverged" ? " · Fork detected" : ""}
-                </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: styles.sm }}>
+                    Session {item.sessionId.slice(0, 8)} · State: {item.state} · Code: {item.codeStatus}
+                    {item.relation === "diverged" ? " · Fork detected" : ""}
+                  </Text>
+                </Pressable>
 
                 {item.relation === "diverged" && item.peerRev && item.peerSourceHost ? (
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
@@ -477,7 +503,7 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
                     </Pressable>
                   </View>
                 ) : null}
-              </Pressable>
+              </View>
             );
           })}
         </View>

@@ -400,7 +400,9 @@ describe("Milestone 4: End-to-end cross-host capture -> encrypt -> store -> fork
           list: async () => ({ entries: [] }),
         },
         providers: {
-          listAvailable: async () => ({ providers: [{ id: "antigravity/gemini-4-neon" }] }),
+          listAvailable: async () => ({
+            providers: [{ provider: "antigravity/gemini-4-neon", available: true }],
+          }),
         },
         agents: {
           create: async (opts: { cwd: string; labels?: Record<string, string> }) => {

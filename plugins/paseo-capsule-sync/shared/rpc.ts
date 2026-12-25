@@ -115,7 +115,7 @@ export const inspectCapsuleRpc = defineRpc({
 });
 
 export const captureNowRpc = defineRpc({
-  name: "capsules.captureNow",
+  name: "capsules.capture-now",
   input: z.strictObject({
     agentId: z.string().min(1).max(128),
   }),
@@ -223,18 +223,5 @@ export const secretsStatusRpc = defineRpc({
     manifestSigningKey: z.boolean(),
     signingPublicKey: z.string().nullable(),
     signingKeyFingerprint: z.string().nullable(),
-  }),
-});
-
-export const secretsSetRpc = defineRpc({
-  name: "secrets.set",
-  input: z.strictObject({
-    name: secretNameSchema,
-    value: z.string().min(1).max(16_384).nullable(),
-  }),
-  output: z.strictObject({
-    saved: z.boolean(),
-    present: z.boolean(),
-    message: z.string().max(256),
   }),
 });

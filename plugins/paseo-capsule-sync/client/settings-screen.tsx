@@ -4,6 +4,7 @@ import {
   useSettings,
 } from "@getpaseo/plugin/client";
 import {
+  copyText,
   Loading,
   ScrollView,
   SettingsAction,
@@ -17,14 +18,12 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   retryCapsuleRpc,
-  secretsSetRpc,
   secretsStatusRpc,
   statusCapsuleRpc,
   validateCapsuleRpc,
-  type SecretName,
 } from "../shared/rpc";
 import { hostSettingsSchema, settingsDef, type HostSettings } from "../shared/settings";
 
@@ -34,7 +33,6 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const queryClient = useQueryClient();
 
   const fetchSecrets = useRpc(secretsStatusRpc);
-  const saveSecret = useRpc(secretsSetRpc);
   const runValidate = useRpc(validateCapsuleRpc);
   const fetchStatus = useRpc(statusCapsuleRpc);
   const retryQueue = useRpc(retryCapsuleRpc);
@@ -52,11 +50,6 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [draft, setDraft] = useState<HostSettings | null>(null);
   const [repoMapJson, setRepoMapJson] = useState("{}");
   const [repoMapError, setRepoMapError] = useState<string | null>(null);
-
-  // Local-only secret input buffers (sent ONLY to OS secret store via secrets.set RPC).
-  const [accessKeyInput, setAccessKeyInput] = useState("");
-  const [secretKeyInput, setSecretKeyInput] = useState("");
-  const [ageIdentityInput, setAgeIdentityInput] = useState("");
   const [validationResults, setValidationResults] = useState<
     { name: string; ok: boolean; detail: string }[] | null
   >(null);
@@ -68,18 +61,6 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setRepoMapError(null);
     }
   }, [settings.status, settings.status === "ready" ? settings.revision : null]);
-
-  const secretMutation = useMutation({
-    mutationFn: ({ name, value }: { name: SecretName; value: string | null }) =>
-      saveSecret({ name, value }),
-    onSuccess: (res) => {
-      toast.show(res.message, { variant: "success" });
-      void queryClient.invalidateQueries({ queryKey: ["paseo-capsule-sync"] });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to save secret.");
-    },
-  });
 
   const validateMutation = useMutation({
     mutationFn: () => runValidate({}),
@@ -107,29 +88,71 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     },
   });
 
-  if (settings.status === "loading" || !draft) {
-    return <Loading />;
-  }
+  const padding = layout.compact ? 12 : 24;
+  const baseFont = theme.fontSize?.base ?? 14;
+  const smallFont = theme.fontSize?.sm ?? 12;
 
+  // Check error / invalid states BEFORE `!draft` so broken settings never hang on <Loading />.
   if (settings.status === "error" || settings.status === "invalid") {
     return (
       <View
         style={{
           flex: 1,
-          padding: layout.compact ? 16 : 24,
+          padding,
           backgroundColor: theme.colors.surface0,
           gap: 12,
         }}
       >
-        <Text style={{ color: theme.colors.statusDanger, fontSize: theme.fontSize?.base ?? 14 }}>
-          Settings error: {settings.error}
+        <Text style={{ color: theme.colors.statusDanger, fontSize: baseFont, fontWeight: "600" }}>
+          Settings {settings.status}: {settings.error}
         </Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void settings.reload()}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: smallFont }}>
+              Reload settings
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              void settings.reset().then((ok) => {
+                if (ok) {
+                  toast.show("Settings reset to defaults.", { variant: "success" });
+                } else {
+                  toast.error("Unable to reset settings.");
+                }
+              });
+            }}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderRadius: 6,
+              backgroundColor: theme.colors.statusDanger,
+            }}
+          >
+            <Text style={{ color: theme.colors.accentForeground, fontSize: smallFont, fontWeight: "600" }}>
+              Reset to defaults
+            </Text>
+          </Pressable>
+        </View>
       </View>
     );
   }
 
-  const padding = layout.compact ? 12 : 24;
-  const smallFont = theme.fontSize?.sm ?? 12;
+  if (settings.status === "loading" || !draft) {
+    return <Loading />;
+  }
 
   const commitDraft = async (next: HostSettings) => {
     const parsed = hostSettingsSchema.safeParse(next);
@@ -141,8 +164,10 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     if (ok) {
       toast.show("Settings saved.", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["paseo-capsule-sync"] });
-    } else if (settings.saveError) {
-      toast.error(settings.saveError);
+    } else {
+      toast.error(
+        settings.saveError ?? "Failed to save settings (possible revision conflict; reload and retry).",
+      );
     }
   };
 
@@ -343,10 +368,10 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="OS Native Secret Store (DPAPI / Keychain)">
+      <SettingsSection title="OS Native Secret Store (Local Provisioning Only)">
         <SettingsCard>
           <SettingsRow
-            label="Native secret store"
+            label="Native secret store readiness"
             hint={
               secrets
                 ? `${secrets.storeKind} · R2 ID: ${secrets.accessKeyId ? "set" : "missing"} · R2 Secret: ${secrets.secretAccessKey ? "set" : "missing"} · age Identity: ${secrets.ageIdentity ? "set" : "missing"} · Signing Key: ${secrets.manifestSigningKey ? "set" : "missing"}`
@@ -354,71 +379,25 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             }
           />
           {secrets?.signingPublicKey ? (
-            <SettingsRow
-              label={`This host signing public key (${secrets.signingKeyFingerprint})`}
-              hint={secrets.signingPublicKey}
-            />
-          ) : (
             <SettingsAction
-              label="Generate host Ed25519 signing key"
-              hint="Creates a signing key pair inside the OS secret store for authenticating manifests."
-              actionLabel="Generate key"
-              disabled={secretMutation.isPending}
-              onPress={() =>
-                secretMutation.mutate({ name: "manifestSigningKey", value: "__GENERATE__" })
-              }
+              label={`Host signing public key (${secrets.signingKeyFingerprint})`}
+              hint="Copy this public key into trustedSigningKeys on both hosts."
+              actionLabel="Copy public key"
+              onPress={() => {
+                void copyText(secrets.signingPublicKey!).then(() =>
+                  toast.show("Copied host signing public key.", { variant: "success" }),
+                );
+              }}
             />
-          )}
-          <SettingsInput
-            label="Update R2 Access Key ID"
-            hint="Stored strictly in OS secret store (never saved in host JSON)."
-            secureTextEntry
-            initialValue=""
-            placeholder="Enter R2 Access Key ID"
-            onChangeText={setAccessKeyInput}
+          ) : null}
+          <SettingsRow
+            label="How to provision or rotate credentials"
+            hint="For security, R2 keys, age private identities, and Ed25519 private signing keys are never accepted over client RPCs or stored in host JSON. Run `npm run setup` locally in the plugin directory on this machine (or `npm run setup -- --status` to inspect presence) to write directly into Windows DPAPI or macOS Keychain."
           />
           <SettingsAction
-            label="Store R2 Access Key ID"
-            actionLabel="Save to OS store"
-            disabled={!accessKeyInput.trim() || secretMutation.isPending}
-            onPress={() => {
-              secretMutation.mutate({ name: "accessKeyId", value: accessKeyInput.trim() });
-              setAccessKeyInput("");
-            }}
-          />
-          <SettingsInput
-            label="Update R2 Secret Access Key"
-            hint="Stored strictly in OS secret store (never saved in host JSON)."
-            secureTextEntry
-            initialValue=""
-            placeholder="Enter R2 Secret Access Key"
-            onChangeText={setSecretKeyInput}
-          />
-          <SettingsAction
-            label="Store R2 Secret Access Key"
-            actionLabel="Save to OS store"
-            disabled={!secretKeyInput.trim() || secretMutation.isPending}
-            onPress={() => {
-              secretMutation.mutate({ name: "secretAccessKey", value: secretKeyInput.trim() });
-              setSecretKeyInput("");
-            }}
-          />
-          <SettingsInput
-            label="Update age Private Identity"
-            hint="Used only for interactive resume decryption. Or run `npm run setup` locally."
-            secureTextEntry
-            initialValue=""
-            placeholder="AGE-SECRET-KEY-1..."
-            onChangeText={setAgeIdentityInput}
-          />
-          <SettingsAction
-            label="Store age Private Identity"
-            actionLabel="Save to OS store"
-            disabled={!ageIdentityInput.trim() || secretMutation.isPending}
-            onPress={() => {
-              secretMutation.mutate({ name: "ageIdentity", value: ageIdentityInput.trim() });
-              setAgeIdentityInput("");
-            }}
+            label="Refresh secret store status"
+            actionLabel="Refresh"
+            onPress={() => void secretsQuery.refetch()}
           />
         </SettingsCard>
       </SettingsSection>
