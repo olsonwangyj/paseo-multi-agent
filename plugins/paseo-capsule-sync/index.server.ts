@@ -5,7 +5,6 @@ import {
   listCapsulesRpc,
   resumeCapsuleRpc,
   retryCapsuleRpc,
-  secretsSetRpc,
   secretsStatusRpc,
   statusCapsuleRpc,
   validateCapsuleRpc,
@@ -16,15 +15,26 @@ import { CapsuleSyncRuntime } from "./server/runtime";
 export default function contribute(server: PluginServerContext) {
   const runtime = new CapsuleSyncRuntime();
   const settingsHandle = server.registerSettings(settingsDef);
+  let disposed = false;
 
-  void settingsHandle.read().then((state) => {
-    if (state.status === "ready") {
-      runtime.updateSettings(state.values);
-    }
-    runtime.startBackgroundDrain();
-  });
+  void settingsHandle
+    .read()
+    .then((state) => {
+      if (disposed) return;
+      if (state.status === "ready") {
+        runtime.updateSettings(state.values);
+      }
+      runtime.startBackgroundDrain();
+    })
+    .catch(() => {
+      // Never allow an unhandled rejection if daemon settings read fails during startup/shutdown.
+      if (!disposed) {
+        runtime.startBackgroundDrain();
+      }
+    });
 
   const unsubSettings = settingsHandle.subscribe((state) => {
+    if (disposed) return;
     if (state.status === "ready") {
       runtime.updateSettings(state.values);
     }
@@ -59,9 +69,9 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(validateCapsuleRpc, async () => runtime.validateEnvironment());
   server.handle(secretsStatusRpc, async () => runtime.getSecretsStatus());
-  server.handle(secretsSetRpc, async (input) => runtime.setSecret(input.name, input.value));
 
   return async () => {
+    disposed = true;
     unsubSettings();
     stopTurnBefore();
     stopTurnAfter();

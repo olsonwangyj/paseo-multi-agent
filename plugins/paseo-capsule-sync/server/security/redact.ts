@@ -70,7 +70,7 @@ const PATTERN_RULES: readonly PatternRule[] = [
   },
   {
     category: "secret_assignment",
-    regex: /(\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key(?:_id)?|secret[_-]?access[_-]?key|auth[_-]?token|private[_-]?key|client[_-]?secret|cloudflare[_-]?api[_-]?token|r2[_-]?secret)\s*[:=]\s*["']?)([^\s"'`;,]{8,256})(["']?)/gi,
+    regex: /((?:^|[\s,{(\["';])(?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|pwd|secret(?:[_-]?access)?[_-]?key|secret|api[_-]?key|access[_-]?key(?:[_-]?id)?|auth[_-]?token|private[_-]?key|client[_-]?secret|(?:github|gitlab|slack|cloudflare|api|access|refresh|bearer|session|npm|pypi|r2)[_-]?token|credentials?)\s*[:=]\s*["']?)(?!\[REDACTED\])([^\s"'`;,)\]}]{8,256})(["']?)/gim,
     replace: (_match, prefix, _value, suffix) => `${prefix}${REDACTION_MARKER}${suffix}`,
   },
 ];

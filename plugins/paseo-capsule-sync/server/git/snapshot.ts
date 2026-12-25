@@ -386,16 +386,52 @@ export async function captureCodeSnapshot(
         stagedMap.set(entry.path, { mode: entry.mode, oid: entry.oid });
       }
 
-      // 4. Build working tree map (Layer 3): tracked working changes + permitted untracked files.
+      // 4. Build working tree map (Layer 3): inspect ONLY tracked paths differing on disk via diff-files.
       const workMap = new Map<string, IndexEntry>(stagedMap);
       const qObjectsDir = join(qDir, "objects");
 
-      // Tracked working files: check every path currently in stagedMap.
-      const stagedPathsToInspect = [...stagedMap.keys()];
-      for (const relPath of stagedPathsToInspect) {
+      const diffFilesRes = await runGit(
+        ["-C", repo.topLevel, "diff-files", "--raw", "-z", "--no-renames"],
+        execOpts,
+      );
+      if (diffFilesRes.exitCode !== 0) {
+        return {
+          status: "blocked",
+          reason: "REPOSITORY_UNAVAILABLE",
+          detail: "Unable to inspect working-tree differences.",
+        };
+      }
+
+      const diffTokens = splitNulBuffer(diffFilesRes.stdout);
+      for (let i = 0; i + 1 < diffTokens.length; i += 2) {
+        const metaPart = diffTokens[i];
+        const relPath = diffTokens[i + 1];
+        if (!metaPart.startsWith(":") || !relPath) continue;
         if (excludedPaths.has(relPath)) continue;
-        const stagedEntry = stagedMap.get(relPath)!;
+
+        const stagedEntry = stagedMap.get(relPath);
+        if (!stagedEntry) continue;
         if (stagedEntry.mode === "160000" || stagedEntry.mode === "120000") continue;
+
+        const parts = metaPart.slice(1).split(" ");
+        if (parts.length < 5) continue;
+        const statusCode = parts[4];
+
+        if (statusCode.startsWith("D")) {
+          // Unstaged deletion on disk.
+          workMap.delete(relPath);
+          continue;
+        }
+
+        // Confirm content/mode actually differs under repo CRLF/gitattributes rules before scanning
+        // (avoids false positives on clean unmodified committed files whose mtime/CRLF stat differs).
+        const quietDiffRes = await runGit(
+          ["-C", repo.topLevel, "diff", "--quiet", "--", relPath],
+          execOpts,
+        );
+        if (quietDiffRes.exitCode === 0) {
+          continue;
+        }
 
         const absPath = join(repo.topLevel, relPath);
         let st;
@@ -403,7 +439,6 @@ export async function captureCodeSnapshot(
           st = await lstat(absPath);
         } catch (err: unknown) {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            // Unstaged deletion on disk.
             workMap.delete(relPath);
             continue;
           }
@@ -416,20 +451,9 @@ export async function captureCodeSnapshot(
           continue;
         }
 
-        // Check eligibility before reading mutable working file contents.
         const headEntry = headEntries.get(relPath);
         const elig = checkFileEligibility(relPath, st.size, maxBlobBytes);
         if (!elig.allowed) {
-          // If the file is unchanged from HEAD and denied, keep HEAD unchanged without counting a mutable exclusion.
-          if (headEntry && headEntry.oid === stagedEntry.oid) {
-            const headBlob = await runGit(["-C", repo.topLevel, "cat-file", "blob", headEntry.oid], {
-              ...execOpts,
-              maxStdoutBytes: maxBlobBytes + 4096,
-            });
-            if (headBlob.exitCode === 0 && st.size === headBlob.stdout.length) {
-              continue;
-            }
-          }
           recordExclusion(
             excluded,
             elig.reason === "denied"
@@ -449,7 +473,23 @@ export async function captureCodeSnapshot(
           continue;
         }
 
+        // Read and scan BEFORE writing any object into Q/objects.
         const diskBytes = await readFile(absPath);
+        const scan = scanBufferForSecrets(diskBytes);
+        if (scan.opaqueBinary || scan.sensitive) {
+          recordExclusion(excluded, scan.opaqueBinary ? "binary" : "sensitive");
+          excludedPaths.add(relPath);
+          // Suppress affected mutable file from BOTH layers; preserve HEAD baseline if any.
+          if (headEntry) {
+            stagedMap.set(relPath, headEntry);
+            workMap.set(relPath, headEntry);
+          } else {
+            stagedMap.delete(relPath);
+            workMap.delete(relPath);
+          }
+          continue;
+        }
+
         // Hash using source repo normalization rules (`--path`) into Q/objects.
         const hashRes = await runGit(
           ["-C", repo.topLevel, "hash-object", "-w", `--path=${relPath}`, "--stdin"],
@@ -476,27 +516,9 @@ export async function captureCodeSnapshot(
               ? "100755"
               : "100644";
 
-        if (workOid === stagedEntry.oid && workMode === stagedEntry.mode) {
-          continue;
+        if (workOid !== stagedEntry.oid || workMode !== stagedEntry.mode) {
+          workMap.set(relPath, { mode: workMode, oid: workOid });
         }
-
-        // File was modified on disk relative to staged index -> scan contents!
-        const scan = scanBufferForSecrets(diskBytes);
-        if (scan.opaqueBinary || scan.sensitive) {
-          recordExclusion(excluded, scan.opaqueBinary ? "binary" : "sensitive");
-          excludedPaths.add(relPath);
-          // Suppress affected mutable file from BOTH layers; preserve HEAD baseline if any.
-          if (headEntry) {
-            stagedMap.set(relPath, headEntry);
-            workMap.set(relPath, headEntry);
-          } else {
-            stagedMap.delete(relPath);
-            workMap.delete(relPath);
-          }
-          continue;
-        }
-
-        workMap.set(relPath, { mode: workMode, oid: workOid });
       }
 
       // Permitted untracked files (including files recreated on disk after staged deletion).

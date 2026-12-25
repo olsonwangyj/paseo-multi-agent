@@ -125,7 +125,10 @@ export async function executeCapturePipeline(
 
       if (codeResult.bundleBytes !== null) {
         const cachedRef = breaker.lookupDedupe(recipientId, "bundle", codeMeta.fingerprint);
-        if (cachedRef) {
+        const canReuseBundle =
+          cachedRef !== null && (await queue.isBlobAvailableForReuse("bundle", cachedRef.sha256));
+
+        if (cachedRef && canReuseBundle) {
           bundleRef = cachedRef;
           codeMeta = { ...codeMeta, bundle: cachedRef };
         } else {
@@ -174,6 +177,8 @@ export async function executeCapturePipeline(
       codeBlockReason,
     });
   } else if (input.cachedCapsule) {
+    // Always align code & codeBlockReason with the current capture so capsule.code.bundle
+    // NEVER disagrees with manifest.bundle.
     capsule = {
       ...input.cachedCapsule,
       capturedAt,
@@ -183,8 +188,8 @@ export async function executeCapturePipeline(
             state: input.interrupted ? "interrupted" : input.cachedCapsule.lastTurn.state,
           }
         : null,
-      code: codeMeta ?? input.cachedCapsule.code,
-      codeBlockReason: codeBlockReason ?? input.cachedCapsule.codeBlockReason,
+      code: codeMeta,
+      codeBlockReason,
     };
   } else {
     capsule = buildConversationCapsule({
@@ -204,24 +209,36 @@ export async function executeCapturePipeline(
     });
   }
 
-  // 3. Encrypt conversation capsule using ONLY the public age recipient.
+  // 3. Encrypt conversation capsule using ONLY the public age recipient (with safe dedupe reuse).
   const semanticDigest = sha256Hex(
     canonicalJson({
       ...capsule,
       capturedAt: "", // Exclude volatile timestamp for semantic comparison
     }),
   );
-  const convPlaintext = new Uint8Array(Buffer.from(JSON.stringify(capsule), "utf8"));
-  const convCiphertext = await ageCipher.encrypt(convPlaintext, settings.agePublicKey, {
-    maxCiphertextBytes: settings.maxBlobBytes,
-    signal: input.signal,
-  });
-  const convRef: BlobRef = {
-    kind: "conversation",
-    sha256: sha256Hex(convCiphertext),
-    bytes: convCiphertext.byteLength,
-  };
-  breaker.rememberDedupe(recipientId, "conversation", semanticDigest, convRef);
+
+  let convCiphertext: Uint8Array | null = null;
+  let convRef: BlobRef;
+  const cachedConvRef = breaker.lookupDedupe(recipientId, "conversation", semanticDigest);
+  const canReuseConv =
+    cachedConvRef !== null &&
+    (await queue.isBlobAvailableForReuse("conversation", cachedConvRef.sha256));
+
+  if (cachedConvRef && canReuseConv) {
+    convRef = cachedConvRef;
+  } else {
+    const convPlaintext = new Uint8Array(Buffer.from(JSON.stringify(capsule), "utf8"));
+    convCiphertext = await ageCipher.encrypt(convPlaintext, settings.agePublicKey, {
+      maxCiphertextBytes: settings.maxBlobBytes,
+      signal: input.signal,
+    });
+    convRef = {
+      kind: "conversation",
+      sha256: sha256Hex(convCiphertext),
+      bytes: convCiphertext.byteLength,
+    };
+    breaker.rememberDedupe(recipientId, "conversation", semanticDigest, convRef);
+  }
 
   // 4. Sign manifest with host Ed25519 signing key from OS secret store.
   const signingKeyBuf = await secretStore.read("manifestSigningKey");

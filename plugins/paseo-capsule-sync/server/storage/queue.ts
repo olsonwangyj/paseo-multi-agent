@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -18,6 +18,8 @@ import {
   type UUID,
 } from "../../shared/schemas";
 import { BillingCircuitBreaker, currentUtcDay } from "./circuit-breaker";
+import type { RevisionAncestryTracker, TrustedSigningKeys } from "./revisions";
+import { RetryableStorageError } from "./s3";
 import { ConflictError, type SnapshotStore } from "./store";
 
 export const queueEntrySchema = z.strictObject({
@@ -33,6 +35,7 @@ export const queueEntrySchema = z.strictObject({
   nextAttemptAt: timestampSchema,
   createdAt: timestampSchema,
   lastErrorCode: z.string().nullable(),
+  blocked: z.boolean().default(false),
 });
 export type QueueEntry = z.infer<typeof queueEntrySchema>;
 
@@ -51,12 +54,22 @@ export const queueJournalSchema = z.strictObject({
       }),
     )
     .default({}),
+  acceptedHeads: z
+    .record(
+      z.string(),
+      z.strictObject({
+        rev: digestSchema,
+        generation: z.number().int().min(1),
+      }),
+    )
+    .default({}),
+  uploadedBlobs: z.array(z.string()).default([]),
 });
 export type QueueJournal = z.infer<typeof queueJournalSchema>;
 
 export interface EnqueuePayload {
   manifest: CapsuleManifest;
-  conversationCiphertext: Uint8Array;
+  conversationCiphertext: Uint8Array | null;
   bundleCiphertext: Uint8Array | null;
 }
 
@@ -69,12 +82,22 @@ export interface PersistentUploadQueueOptions {
   now?: () => number;
 }
 
+export interface DrainOptions {
+  sessionId?: UUID;
+  force?: boolean;
+  signal?: AbortSignal;
+  ancestry?: RevisionAncestryTracker;
+  trustedKeys?: TrustedSigningKeys;
+}
+
 export interface DrainResult {
   attempted: number;
   published: number;
   remaining: number;
   lastError: CapsuleErrorPayload | null;
 }
+
+const MAX_TRACKED_UPLOADED_BLOBS = 1_024;
 
 export function defaultQueuePaths(): { journalPath: string; blobsDir: string } {
   const base = join(homedir(), ".paseo");
@@ -86,7 +109,8 @@ export function defaultQueuePaths(): { journalPath: string; blobsDir: string } {
 
 /**
  * Durable offline publication queue storing ONLY encrypted payloads and signed manifests.
- * Enforces mandatory publication order: blobs -> immutable revision -> host manifest.
+ * Enforces single-flight draining and mandatory publication order:
+ * blobs -> immutable revision -> conditional host manifest.
  */
 export class PersistentUploadQueue {
   private readonly journalPath: string;
@@ -99,6 +123,7 @@ export class PersistentUploadQueue {
   private journal: QueueJournal;
   private loaded = false;
   private writeLock: Promise<void> = Promise.resolve();
+  private inFlightDrain: Promise<DrainResult> | null = null;
   private lastError: CapsuleErrorPayload | null = null;
   private lastSyncAt: string | null = null;
 
@@ -116,6 +141,8 @@ export class PersistentUploadQueue {
       utcDay: currentUtcDay(this.now()),
       putsReserved: 0,
       acknowledgedHeads: {},
+      acceptedHeads: {},
+      uploadedBlobs: [],
     };
   }
 
@@ -138,8 +165,12 @@ export class PersistentUploadQueue {
     }
   }
 
+  private blobFileName(kind: BlobKind, sha256: Digest): string {
+    return `${sha256}.${kind}.age`;
+  }
+
   private blobFilePath(kind: BlobKind, sha256: Digest): string {
-    return join(this.blobsDir, `${sha256}.${kind}.age`);
+    return join(this.blobsDir, this.blobFileName(kind, sha256));
   }
 
   private headKey(hostId: HostId, sessionId: UUID): string {
@@ -187,6 +218,57 @@ export class PersistentUploadQueue {
     }
   }
 
+  /**
+   * Returns true iff a deduped encrypted blob is either confirmed uploaded remotely
+   * OR still staged on local disk in `blobsDir`.
+   */
+  async isBlobAvailableForReuse(kind: BlobKind, sha256: Digest): Promise<boolean> {
+    await this.load();
+    const name = this.blobFileName(kind, sha256);
+    if (this.journal.uploadedBlobs.includes(name)) {
+      return true;
+    }
+    try {
+      await access(this.blobFilePath(kind, sha256));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private markBlobUploadedLocked(kind: BlobKind, sha256: Digest): void {
+    const name = this.blobFileName(kind, sha256);
+    if (!this.journal.uploadedBlobs.includes(name)) {
+      this.journal.uploadedBlobs.push(name);
+      if (this.journal.uploadedBlobs.length > MAX_TRACKED_UPLOADED_BLOBS) {
+        this.journal.uploadedBlobs = this.journal.uploadedBlobs.slice(-MAX_TRACKED_UPLOADED_BLOBS);
+      }
+    }
+  }
+
+  getAcceptedHeads(): Record<string, { rev: Digest; generation: number }> {
+    return { ...this.journal.acceptedHeads };
+  }
+
+  async persistAcceptedHeads(
+    heads: Record<string, { rev: Digest; generation: number }>,
+  ): Promise<void> {
+    await this.load();
+    await this.withWriteLock(async () => {
+      let changed = false;
+      for (const [key, val] of Object.entries(heads)) {
+        const prev = this.journal.acceptedHeads[key];
+        if (!prev || val.generation > prev.generation) {
+          this.journal.acceptedHeads[key] = { rev: val.rev, generation: val.generation };
+          changed = true;
+        }
+      }
+      if (changed) {
+        await this.persistLocked();
+      }
+    });
+  }
+
   async getQueueDiskBytes(): Promise<number> {
     try {
       const files = await readdir(this.blobsDir);
@@ -220,10 +302,9 @@ export class PersistentUploadQueue {
     hostId: HostId,
     sessionId: UUID,
   ): { rev: Digest; generation: number } | null {
-    // Prefer newest queued entry for this session so child revisions chain properly while offline.
     for (let i = this.journal.entries.length - 1; i >= 0; i -= 1) {
       const e = this.journal.entries[i];
-      if (e.sourceHost === hostId && e.sessionId === sessionId) {
+      if (!e.blocked && e.sourceHost === hostId && e.sessionId === sessionId) {
         return { rev: e.manifest.rev, generation: e.manifest.generation };
       }
     }
@@ -247,7 +328,10 @@ export class PersistentUploadQueue {
     await this.load();
     const manifest = capsuleManifestSchema.parse(payload.manifest);
 
-    if (payload.conversationCiphertext.byteLength > this.maxBlobBytes) {
+    if (
+      payload.conversationCiphertext &&
+      payload.conversationCiphertext.byteLength > this.maxBlobBytes
+    ) {
       throw new CapsuleSyncError(
         "PAYLOAD_TOO_LARGE",
         "Encrypted conversation blob exceeds maximum blob size.",
@@ -263,7 +347,8 @@ export class PersistentUploadQueue {
     return this.withWriteLock(async () => {
       const currentBytes = await this.getQueueDiskBytes();
       const incomingBytes =
-        payload.conversationCiphertext.byteLength + (payload.bundleCiphertext?.byteLength ?? 0);
+        (payload.conversationCiphertext?.byteLength ?? 0) +
+        (payload.bundleCiphertext?.byteLength ?? 0);
       if (currentBytes + incomingBytes > this.maxQueueBytes) {
         throw new CapsuleSyncError(
           "BUDGET_EXHAUSTED",
@@ -272,8 +357,10 @@ export class PersistentUploadQueue {
       }
 
       await mkdir(this.blobsDir, { recursive: true });
-      const convPath = this.blobFilePath("conversation", manifest.conversation.sha256);
-      await writeFile(convPath, payload.conversationCiphertext, { mode: 0o600 });
+      if (payload.conversationCiphertext) {
+        const convPath = this.blobFilePath("conversation", manifest.conversation.sha256);
+        await writeFile(convPath, payload.conversationCiphertext, { mode: 0o600 });
+      }
 
       if (manifest.bundle && payload.bundleCiphertext) {
         const bundlePath = this.blobFilePath("bundle", manifest.bundle.sha256);
@@ -296,6 +383,7 @@ export class PersistentUploadQueue {
         nextAttemptAt: nowIso,
         createdAt: nowIso,
         lastErrorCode: null,
+        blocked: false,
       };
 
       this.journal.entries.push(entry);
@@ -307,9 +395,9 @@ export class PersistentUploadQueue {
   private async pruneUnreferencedBlobsLocked(): Promise<void> {
     const referenced = new Set<string>();
     for (const entry of this.journal.entries) {
-      referenced.add(`${entry.manifest.conversation.sha256}.conversation.age`);
+      referenced.add(this.blobFileName("conversation", entry.manifest.conversation.sha256));
       if (entry.manifest.bundle) {
-        referenced.add(`${entry.manifest.bundle.sha256}.bundle.age`);
+        referenced.add(this.blobFileName("bundle", entry.manifest.bundle.sha256));
       }
     }
     try {
@@ -325,29 +413,40 @@ export class PersistentUploadQueue {
   }
 
   /**
-   * Drains eligible queued entries in per-session FIFO order against `store`.
+   * Single-flight drain: concurrent callers share the active in-flight drain promise so
+   * overlapping timers, post-capture triggers, and manual retries never publish the same
+   * queue entry concurrently.
    */
-  async drain(
-    store: SnapshotStore,
-    options?: { sessionId?: UUID; force?: boolean; signal?: AbortSignal },
-  ): Promise<DrainResult> {
+  async drain(store: SnapshotStore, options?: DrainOptions): Promise<DrainResult> {
+    if (this.inFlightDrain) {
+      return this.inFlightDrain;
+    }
+    const run = this.drainInternal(store, options).finally(() => {
+      if (this.inFlightDrain === run) {
+        this.inFlightDrain = null;
+      }
+    });
+    this.inFlightDrain = run;
+    return run;
+  }
+
+  private async drainInternal(store: SnapshotStore, options?: DrainOptions): Promise<DrainResult> {
     await this.load();
 
     let attempted = 0;
     let published = 0;
     let drainError: CapsuleErrorPayload | null = null;
 
-    // Pick eligible entries in FIFO order, preserving per-session ordering (stop a session on first failure).
     const blockedSessions = new Set<string>();
     const entryIds = this.journal.entries
-      .filter((e) => !options?.sessionId || e.sessionId === options.sessionId)
+      .filter((e) => !e.blocked && (!options?.sessionId || e.sessionId === options.sessionId))
       .map((e) => e.id);
 
     for (const entryId of entryIds) {
       if (options?.signal?.aborted) break;
 
       const entry = this.journal.entries.find((e) => e.id === entryId);
-      if (!entry) continue;
+      if (!entry || entry.blocked) continue;
       if (blockedSessions.has(entry.sessionId)) continue;
 
       if (!options?.force && Date.parse(entry.nextAttemptAt) > this.now()) {
@@ -357,7 +456,7 @@ export class PersistentUploadQueue {
 
       attempted += 1;
       try {
-        await this.publishEntry(store, entry, options?.signal);
+        await this.publishEntry(store, entry, options);
         published += 1;
         this.breaker.recordSuccess();
         this.lastSyncAt = new Date(this.now()).toISOString();
@@ -368,7 +467,17 @@ export class PersistentUploadQueue {
         this.lastError = payload;
         blockedSessions.add(entry.sessionId);
 
-        if (payload.retryable && payload.code !== "BUDGET_EXHAUSTED" && payload.code !== "CIRCUIT_OPEN") {
+        const isNonRetryableConflict =
+          payload.code === "DIVERGED" || (payload.code === "CONFLICT" && !payload.retryable);
+        const retryAfterSec =
+          err instanceof RetryableStorageError ? err.retryAfterSec : undefined;
+
+        if (
+          payload.retryable &&
+          payload.code !== "BUDGET_EXHAUSTED" &&
+          payload.code !== "CIRCUIT_OPEN" &&
+          !isNonRetryableConflict
+        ) {
           this.breaker.recordTransientFailure();
         }
 
@@ -377,13 +486,21 @@ export class PersistentUploadQueue {
           if (target) {
             target.attempts += 1;
             target.lastErrorCode = payload.code;
-            const delayMs = this.breaker.computeBackoffMs(target.attempts);
-            target.nextAttemptAt = new Date(this.now() + delayMs).toISOString();
+            if (isNonRetryableConflict) {
+              target.blocked = true;
+            } else {
+              const delayMs = this.breaker.computeBackoffMs(target.attempts, retryAfterSec);
+              target.nextAttemptAt = new Date(this.now() + delayMs).toISOString();
+            }
             await this.persistLocked();
           }
         });
 
-        if (payload.code === "STORAGE_AUTH" || payload.code === "BUDGET_EXHAUSTED" || payload.code === "CIRCUIT_OPEN") {
+        if (
+          payload.code === "STORAGE_AUTH" ||
+          payload.code === "BUDGET_EXHAUSTED" ||
+          payload.code === "CIRCUIT_OPEN"
+        ) {
           break;
         }
       }
@@ -400,9 +517,10 @@ export class PersistentUploadQueue {
   private async publishEntry(
     store: SnapshotStore,
     entry: QueueEntry,
-    signal?: AbortSignal,
+    options?: DrainOptions,
   ): Promise<void> {
     const { manifest } = entry;
+    const signal = options?.signal;
 
     // Phase 1: Upload missing immutable blobs (conversation + optional bundle).
     if (entry.phase === "blobs") {
@@ -429,6 +547,10 @@ export class PersistentUploadQueue {
       }
 
       await this.withWriteLock(async () => {
+        this.markBlobUploadedLocked("conversation", manifest.conversation.sha256);
+        if (manifest.bundle) {
+          this.markBlobUploadedLocked("bundle", manifest.bundle.sha256);
+        }
         entry.phase = "revision";
         await this.persistLocked();
       });
@@ -461,20 +583,40 @@ export class PersistentUploadQueue {
       publishedEtag = info.etag;
     } catch (err) {
       if (err instanceof ConflictError) {
-        // Check if a previous lost response already published this exact revision.
         const remote = await store.getManifest(manifest.sourceHost, manifest.sessionId, signal);
         if (remote && remote.manifest.rev === manifest.rev) {
+          // Previous attempt succeeded remotely before response arrived.
           publishedEtag = remote.etag;
-        } else if (remote && remote.manifest.rev === manifest.parentRev) {
-          // Remote is our exact expected parent; retry once with fresh ETag.
-          this.breaker.reservePut();
-          await this.withWriteLock(() => this.persistLocked());
-          const retryInfo = await store.putManifest(
-            manifest,
-            { type: "match", etag: remote.etag },
-            signal,
-          );
-          publishedEtag = retryInfo.etag;
+        } else if (remote) {
+          // Only retry if remote head is proven to be a strict ancestor of this manifest.
+          let remoteIsAncestor = remote.manifest.rev === manifest.parentRev;
+          if (!remoteIsAncestor && options?.ancestry && options?.trustedKeys) {
+            remoteIsAncestor = await options.ancestry.isStrictAncestor(
+              store,
+              options.trustedKeys,
+              remote.manifest,
+              manifest,
+              signal,
+            );
+          }
+
+          if (remoteIsAncestor) {
+            this.breaker.reservePut();
+            await this.withWriteLock(() => this.persistLocked());
+            const retryInfo = await store.putManifest(
+              manifest,
+              { type: "match", etag: remote.etag },
+              signal,
+            );
+            publishedEtag = retryInfo.etag;
+          } else {
+            // Truly diverged remote head — mark non-retryable instead of burning PUTs forever.
+            throw new CapsuleSyncError(
+              "DIVERGED",
+              "Remote host manifest diverged from this local checkpoint; resolve fork before publishing.",
+              false,
+            );
+          }
         } else {
           throw err;
         }
@@ -483,11 +625,16 @@ export class PersistentUploadQueue {
       }
     }
 
-    // Phase 4: Persist acknowledgement and prune unreferenced local ciphertext blobs.
+    // Phase 4: Persist acknowledgement, accepted head, and prune unreferenced local ciphertext blobs.
     await this.withWriteLock(async () => {
-      this.journal.acknowledgedHeads[this.headKey(manifest.sourceHost, manifest.sessionId)] = {
+      const hKey = this.headKey(manifest.sourceHost, manifest.sessionId);
+      this.journal.acknowledgedHeads[hKey] = {
         rev: manifest.rev,
         etag: publishedEtag,
+        generation: manifest.generation,
+      };
+      this.journal.acceptedHeads[hKey] = {
+        rev: manifest.rev,
         generation: manifest.generation,
       };
       this.journal.entries = this.journal.entries.filter((e) => e.id !== entry.id);

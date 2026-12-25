@@ -214,7 +214,28 @@ export async function restoreCodeSnapshot(
         if (!meta.indexCommit || !meta.workCommit) {
           throw new CapsuleSyncError("INTEGRITY", "Bundle provided without synthetic commit references.");
         }
-        parseAndSanitizeBundle(bundleBytes, SYNTHETIC_BUNDLE_REF, meta.workCommit, meta.objectFormat);
+        const { parsed } = parseAndSanitizeBundle(
+          bundleBytes,
+          SYNTHETIC_BUNDLE_REF,
+          meta.workCommit,
+          meta.objectFormat,
+        );
+        if (meta.baseSha === null) {
+          if (parsed.prerequisites.length !== 0) {
+            throw new CapsuleSyncError(
+              "INTEGRITY",
+              "Self-contained Git bundle unexpectedly declared prerequisites.",
+            );
+          }
+        } else if (
+          parsed.prerequisites.length !== 1 ||
+          parsed.prerequisites[0] !== meta.baseSha
+        ) {
+          throw new CapsuleSyncError(
+            "INTEGRITY",
+            "Git bundle prerequisites did not match signed base commit.",
+          );
+        }
 
         const qDir = join(scratchDir, "quarantine.git");
         const bundleFile = join(scratchDir, "incoming.bundle");
@@ -293,6 +314,44 @@ export async function restoreCodeSnapshot(
           .split(/\r?\n/)
           .map((s) => s.trim())
           .filter((oid) => oid.length > 0 && oid !== meta.indexCommit && oid !== meta.workCommit);
+
+        // Enforce quarantine resource bounds (object count and total decompressed bytes).
+        const MAX_QUARANTINE_OBJECTS = 50_000;
+        const MAX_QUARANTINE_EXPANDED_BYTES = 256 * 1024 * 1024;
+        if (approvedOids.length > MAX_QUARANTINE_OBJECTS) {
+          throw new CapsuleSyncError(
+            "PAYLOAD_TOO_LARGE",
+            "Quarantine object count exceeded safety limit.",
+          );
+        }
+        if (approvedOids.length > 0) {
+          const sizeCheckRes = await runGit(
+            ["--git-dir", qDir, "cat-file", "--batch-check=%(objectsize)"],
+            {
+              ...execOpts,
+              stdin: approvedOids.join("\n") + "\n",
+            },
+          );
+          if (sizeCheckRes.exitCode !== 0) {
+            throw new CapsuleSyncError("INTEGRITY", "Unable to inspect quarantine object sizes.");
+          }
+          let totalExpanded = 0;
+          for (const line of sizeCheckRes.stdout.toString("utf8").split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            const n = Number(trimmed);
+            if (!Number.isFinite(n) || n < 0) {
+              throw new CapsuleSyncError("INTEGRITY", "Quarantine contains missing or invalid object.");
+            }
+            totalExpanded += n;
+            if (totalExpanded > MAX_QUARANTINE_EXPANDED_BYTES) {
+              throw new CapsuleSyncError(
+                "PAYLOAD_TOO_LARGE",
+                "Quarantine expanded byte size exceeded safety limit.",
+              );
+            }
+          }
+        }
 
         if (approvedOids.length > 0) {
           const packRes = await runGit(["--git-dir", qDir, "pack-objects", "--stdout"], {
@@ -434,6 +493,48 @@ export async function restoreCodeSnapshot(
       const restoredIndexTree = checkIndexTreeRes.stdout.toString("utf8").trim();
       if (restoredIndexTree !== meta.indexTree) {
         throw new CapsuleSyncError("RESTORE_FAILED", "Restored staged index tree mismatch.");
+      }
+
+      // Verify reconstructed working projection matches captured workTree (W).
+      const verifyWorkIndex = join(scratchDir, "verify-work.index");
+      const verifyEnv = { GIT_INDEX_FILE: verifyWorkIndex };
+      await runGit(["-C", worktreePath, "read-tree", "--empty"], { ...execOpts, env: verifyEnv });
+      const verifyLines: string[] = [];
+      for (const [relPath, expectedEntry] of workTreeEntries) {
+        if (expectedEntry.mode === "160000" || expectedEntry.mode === "120000") {
+          verifyLines.push(`${expectedEntry.mode} ${expectedEntry.oid} 0\t${relPath}\0`);
+          continue;
+        }
+        const diskPath = join(worktreePath, relPath);
+        const hashArgs = indexTreeEntries.has(relPath)
+          ? ["-C", worktreePath, "hash-object", `--path=${relPath}`, diskPath]
+          : ["-C", worktreePath, "hash-object", "--no-filters", diskPath];
+        const hRes = await runGit(hashArgs, execOpts);
+        if (hRes.exitCode !== 0) {
+          throw new CapsuleSyncError(
+            "RESTORE_FAILED",
+            "Unable to verify materialized working file.",
+          );
+        }
+        const actualOid = hRes.stdout.toString("utf8").trim();
+        verifyLines.push(`${expectedEntry.mode} ${actualOid} 0\t${relPath}\0`);
+      }
+      if (verifyLines.length > 0) {
+        const updVerify = await runGit(["-C", worktreePath, "update-index", "-z", "--index-info"], {
+          ...execOpts,
+          env: verifyEnv,
+          stdin: verifyLines.join(""),
+        });
+        if (updVerify.exitCode !== 0) {
+          throw new CapsuleSyncError("RESTORE_FAILED", "Unable to build verification working index.");
+        }
+      }
+      const checkWorkTreeRes = await runGit(["-C", worktreePath, "write-tree"], {
+        ...execOpts,
+        env: verifyEnv,
+      });
+      if (checkWorkTreeRes.exitCode !== 0 || checkWorkTreeRes.stdout.toString("utf8").trim() !== meta.workTree) {
+        throw new CapsuleSyncError("RESTORE_FAILED", "Restored working tree did not match captured snapshot.");
       }
 
       // Compute compact diff stat for resume context.

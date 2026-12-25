@@ -28,6 +28,13 @@ export interface S3SnapshotStoreOptions {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_LIST_XML_BYTES = 2 * 1024 * 1024;
 
+function safeFromCodePoint(code: number, fallback: string): string {
+  if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+    return fallback;
+  }
+  return String.fromCodePoint(code);
+}
+
 function decodeXmlEntities(text: string): string {
   return text.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (full, ent: string) => {
     switch (ent) {
@@ -44,11 +51,11 @@ function decodeXmlEntities(text: string): string {
       default: {
         if (ent.startsWith("#x")) {
           const code = Number.parseInt(ent.slice(2), 16);
-          return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+          return safeFromCodePoint(code, full);
         }
         if (ent.startsWith("#")) {
           const code = Number.parseInt(ent.slice(1), 10);
-          return Number.isFinite(code) ? String.fromCodePoint(code) : full;
+          return safeFromCodePoint(code, full);
         }
         return full;
       }
@@ -124,7 +131,36 @@ async function readBoundedBody(response: Response, maxBytes: number): Promise<Ui
   return new Uint8Array(Buffer.concat(chunks, total));
 }
 
-function classifyHttpError(status: number, currentEtag?: string): CapsuleSyncError {
+export class RetryableStorageError extends CapsuleSyncError {
+  readonly retryAfterSec?: number;
+
+  constructor(message: string, retryAfterSec?: number) {
+    super("STORAGE_UNAVAILABLE", message, true);
+    this.name = "RetryableStorageError";
+    this.retryAfterSec = retryAfterSec;
+  }
+}
+
+export function parseRetryAfterSec(headerValue: string | null): number | undefined {
+  if (!headerValue) return undefined;
+  const trimmed = headerValue.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    return Number.isFinite(secs) && secs > 0 ? secs : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const deltaSec = Math.ceil((dateMs - Date.now()) / 1000);
+    return deltaSec > 0 ? deltaSec : undefined;
+  }
+  return undefined;
+}
+
+function classifyHttpError(
+  status: number,
+  currentEtag?: string,
+  retryAfterHeader?: string | null,
+): CapsuleSyncError {
   if (status === 412 || status === 409) {
     return new ConflictError(`Conditional write rejected with HTTP ${status}.`, currentEtag);
   }
@@ -139,11 +175,9 @@ function classifyHttpError(status: number, currentEtag?: string): CapsuleSyncErr
     return new CapsuleSyncError("PAYLOAD_TOO_LARGE", "Storage rejected oversized object (HTTP 413).", false);
   }
   if (status === 408 || status === 429 || status >= 500) {
-    return new CapsuleSyncError(
-      "STORAGE_UNAVAILABLE",
-      `Transient storage failure (HTTP ${status}).`,
-      true,
-    );
+    const retryAfterSec =
+      status === 429 || status === 503 ? parseRetryAfterSec(retryAfterHeader ?? null) : undefined;
+    return new RetryableStorageError(`Transient storage failure (HTTP ${status}).`, retryAfterSec);
   }
   return new CapsuleSyncError("STORAGE_UNAVAILABLE", `Unexpected storage HTTP ${status}.`, false);
 }
@@ -272,7 +306,7 @@ export class S3SnapshotStore extends BaseSnapshotStore {
     assertValidStorageKey(key);
     const res = await this.sendSigned("HEAD", this.buildObjectUrl(key), { signal });
     if (res.status === 404) return null;
-    if (!res.ok) throw classifyHttpError(res.status);
+    if (!res.ok) throw classifyHttpError(res.status, undefined, res.headers.get("retry-after"));
     const etag = res.headers.get("etag") ?? "";
     const bytes = Number(res.headers.get("content-length") ?? "0");
     return { etag, bytes };
@@ -282,7 +316,7 @@ export class S3SnapshotStore extends BaseSnapshotStore {
     assertValidStorageKey(key);
     const res = await this.sendSigned("GET", this.buildObjectUrl(key), { signal });
     if (res.status === 404) return null;
-    if (!res.ok) throw classifyHttpError(res.status);
+    if (!res.ok) throw classifyHttpError(res.status, undefined, res.headers.get("retry-after"));
     const body = await readBoundedBody(res, this.maxResponseBytes);
     const etag = res.headers.get("etag") ?? "";
     return { body, etag };
@@ -313,7 +347,11 @@ export class S3SnapshotStore extends BaseSnapshotStore {
       signal,
     });
     if (!res.ok) {
-      throw classifyHttpError(res.status, res.headers.get("etag") ?? undefined);
+      throw classifyHttpError(
+        res.status,
+        res.headers.get("etag") ?? undefined,
+        res.headers.get("retry-after"),
+      );
     }
     const etag = res.headers.get("etag") ?? `"${""}"`;
     return { etag, bytes: body.byteLength };
@@ -322,7 +360,7 @@ export class S3SnapshotStore extends BaseSnapshotStore {
   async list(prefix: string, cursor?: string, signal?: AbortSignal): Promise<ListPage> {
     assertValidListPrefix(prefix);
     const res = await this.sendSigned("GET", this.buildListUrl(prefix, cursor), { signal });
-    if (!res.ok) throw classifyHttpError(res.status);
+    if (!res.ok) throw classifyHttpError(res.status, undefined, res.headers.get("retry-after"));
     const bytes = await readBoundedBody(res, MAX_LIST_XML_BYTES);
     const xml = Buffer.from(bytes).toString("utf8");
     const parsed = parseListObjectsV2Xml(xml);

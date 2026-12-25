@@ -5,12 +5,8 @@ import type {
   PluginSessionOpenRequest,
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
-import { CapsuleSyncError, toErrorPayload } from "../shared/errors";
-import type {
-  CapsuleSummaryItem,
-  ResumeMode,
-  SecretName,
-} from "../shared/rpc";
+import { CapsuleSyncError, type CapsuleErrorPayload, toErrorPayload } from "../shared/errors";
+import type { CapsuleSummaryItem, ResumeMode } from "../shared/rpc";
 import {
   uuidSchema,
   type CapsuleManifest,
@@ -37,14 +33,10 @@ import {
 import { CaptureScheduler } from "./scheduler";
 import { AgeCipher } from "./security/age";
 import { createNativeSecretStore, type SecretStore } from "./security/secrets";
-import {
-  derivePublicKeyBase64Url,
-  generateSigningKeyPair,
-  publicKeyFingerprint,
-} from "./security/signatures";
+import { derivePublicKeyBase64Url, publicKeyFingerprint } from "./security/signatures";
 import { BillingCircuitBreaker } from "./storage/circuit-breaker";
 import { LocalDirSnapshotStore } from "./storage/local-dir";
-import { PersistentUploadQueue } from "./storage/queue";
+import { PersistentUploadQueue, type DrainResult } from "./storage/queue";
 import { RevisionAncestryTracker } from "./storage/revisions";
 import { S3SnapshotStore } from "./storage/s3";
 import type { SnapshotStore } from "./storage/store";
@@ -88,6 +80,7 @@ export class CapsuleSyncRuntime {
   private readonly agents = new Map<string, TrackedAgentState>();
   private readonly abortController = new AbortController();
   private drainTimer: ReturnType<typeof setInterval> | null = null;
+  private lastRuntimeError: CapsuleErrorPayload | null = null;
 
   constructor(options: CapsuleSyncRuntimeOptions = {}) {
     this.settings = options.initialSettings ?? DEFAULT_HOST_SETTINGS;
@@ -120,16 +113,35 @@ export class CapsuleSyncRuntime {
     });
   }
 
+  hasActiveDrainTimer(): boolean {
+    return this.drainTimer !== null;
+  }
+
   startBackgroundDrain(): void {
-    void this.queue.load().then(() => {
-      if (this.settings.enabled) {
-        void this.tryDrainQueue();
-      }
-    });
-    if (!this.drainTimer) {
+    if (this.abortController.signal.aborted) return;
+
+    void this.queue
+      .load()
+      .then(() => {
+        if (this.abortController.signal.aborted) return;
+        this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
+        if (this.settings.enabled) {
+          void this.tryDrainQueue().catch((err) => {
+            this.lastRuntimeError = toErrorPayload(err);
+          });
+        }
+      })
+      .catch((err) => {
+        this.lastRuntimeError = toErrorPayload(err);
+      });
+
+    if (!this.drainTimer && !this.abortController.signal.aborted) {
       this.drainTimer = setInterval(() => {
+        if (this.abortController.signal.aborted) return;
         if (this.settings.enabled && this.queue.getEntries().length > 0) {
-          void this.tryDrainQueue();
+          void this.tryDrainQueue().catch((err) => {
+            this.lastRuntimeError = toErrorPayload(err);
+          });
         }
       }, 30_000);
     }
@@ -223,11 +235,13 @@ export class CapsuleSyncRuntime {
   }
 
   onTurnBefore(agent: PluginHookAgent, turnId: string | null, paseo: PaseoApi): void {
-    if (agent.background || !this.settings.enabled) return;
+    if (this.abortController.signal.aborted || agent.background || !this.settings.enabled) return;
     const tracked = this.getOrTrackAgent(agent, paseo);
     tracked.activeTurnId = turnId ?? `turn-${Date.now()}`;
     this.scheduler.startActiveTurn(agent.id, agent.cwd);
-    void this.captureTrackedAgent(agent.id, "active", false);
+    void this.captureTrackedAgent(agent.id, "active", false).catch((err) => {
+      this.lastRuntimeError = toErrorPayload(err);
+    });
   }
 
   onTurnAfter(
@@ -236,31 +250,35 @@ export class CapsuleSyncRuntime {
     outcome: PluginTurnOutcome,
     paseo: PaseoApi,
   ): void {
-    if (agent.background || !this.settings.enabled) return;
+    if (this.abortController.signal.aborted || agent.background || !this.settings.enabled) return;
     const tracked = this.getOrTrackAgent(agent, paseo);
     tracked.activeTurnId = null;
     this.scheduler.stopActiveTurn(agent.id);
     const interrupted = outcome.kind !== "completed";
     const state: CapsuleState = interrupted ? "interrupted" : "completed";
-    void this.captureTrackedAgent(agent.id, state, interrupted);
+    void this.captureTrackedAgent(agent.id, state, interrupted).catch((err) => {
+      this.lastRuntimeError = toErrorPayload(err);
+    });
   }
 
   onAgentClose(agent: PluginHookAgent, paseo: PaseoApi): void {
     if (agent.background) return;
     const tracked = this.agents.get(agent.id);
     this.scheduler.closeSession(agent.id);
-    if (!this.settings.enabled) {
+    if (this.abortController.signal.aborted || !this.settings.enabled) {
       this.agents.delete(agent.id);
       return;
     }
     const target = tracked ?? this.getOrTrackAgent(agent, paseo);
     const wasActive = target.activeTurnId !== null;
     target.activeTurnId = null;
-    void this.captureTrackedAgent(agent.id, wasActive ? "interrupted" : "closed", wasActive).finally(
-      () => {
+    void this.captureTrackedAgent(agent.id, wasActive ? "interrupted" : "closed", wasActive)
+      .catch((err) => {
+        this.lastRuntimeError = toErrorPayload(err);
+      })
+      .finally(() => {
         this.agents.delete(agent.id);
-      },
-    );
+      });
   }
 
   prepareAgentOpen(request: PluginSessionOpenRequest): PluginSessionOpenRequest | undefined {
@@ -271,55 +289,72 @@ export class CapsuleSyncRuntime {
     agentId: string,
     state: CapsuleState,
     interrupted: boolean,
-  ): Promise<{ sessionId: UUID; rev: Digest; codeStatus: CapsuleManifest["codeStatus"]; queued: boolean } | null> {
+  ): Promise<{
+    sessionId: UUID;
+    rev: Digest;
+    codeStatus: CapsuleManifest["codeStatus"];
+    queued: boolean;
+  } | null> {
+    if (this.abortController.signal.aborted) return null;
     const tracked = this.agents.get(agentId);
-    if (!tracked) return null;
-    if (!this.settings.enabled) return null;
-    if (validateActiveHostSettings(this.settings, { allowLoopbackHttp: this.allowLoopbackHttp }).length > 0) {
+    if (!tracked || !this.settings.enabled) return null;
+    if (
+      validateActiveHostSettings(this.settings, { allowLoopbackHttp: this.allowLoopbackHttp })
+        .length > 0
+    ) {
       return null;
     }
 
-    return this.scheduler.withWorktreeLock(tracked.cwd, async () => {
-      const localHead = this.queue.getLatestLocalHead(this.settings.hostId, tracked.sessionId);
-      const parentRev = localHead?.rev ?? tracked.parentRev;
-      const generation = (localHead?.generation ?? tracked.generation) + 1;
+    try {
+      return await this.scheduler.withWorktreeLock(tracked.cwd, async () => {
+        await this.queue.load();
+        const localHead = this.queue.getLatestLocalHead(this.settings.hostId, tracked.sessionId);
+        const parentRev = localHead?.rev ?? tracked.parentRev;
+        const generation = (localHead?.generation ?? tracked.generation) + 1;
 
-      const outcome = await executeCapturePipeline(
-        {
-          settings: this.settings,
-          secretStore: this.secretStore,
-          ageCipher: this.ageCipher,
-          breaker: this.breaker,
-          queue: this.queue,
-        },
-        {
+        const outcome = await executeCapturePipeline(
+          {
+            settings: this.settings,
+            secretStore: this.secretStore,
+            ageCipher: this.ageCipher,
+            breaker: this.breaker,
+            queue: this.queue,
+          },
+          {
+            sessionId: tracked.sessionId,
+            agentId: tracked.agentId,
+            cwd: tracked.cwd,
+            agentTitle: tracked.title,
+            state,
+            activeTurnId: tracked.activeTurnId,
+            interrupted,
+            parentRev,
+            generation,
+            paseo: tracked.paseo,
+            cachedCapsule: tracked.cachedCapsule,
+            signal: this.abortController.signal,
+          },
+        );
+
+        tracked.parentRev = outcome.manifest.rev;
+        tracked.generation = outcome.manifest.generation;
+        tracked.cachedCapsule = outcome.capsule;
+        this.lastRuntimeError = null;
+
+        void this.tryDrainQueue().catch((err) => {
+          this.lastRuntimeError = toErrorPayload(err);
+        });
+        return {
           sessionId: tracked.sessionId,
-          agentId: tracked.agentId,
-          cwd: tracked.cwd,
-          agentTitle: tracked.title,
-          state,
-          activeTurnId: tracked.activeTurnId,
-          interrupted,
-          parentRev,
-          generation,
-          paseo: tracked.paseo,
-          cachedCapsule: tracked.cachedCapsule,
-          signal: this.abortController.signal,
-        },
-      );
-
-      tracked.parentRev = outcome.manifest.rev;
-      tracked.generation = outcome.manifest.generation;
-      tracked.cachedCapsule = outcome.capsule;
-
-      void this.tryDrainQueue();
-      return {
-        sessionId: tracked.sessionId,
-        rev: outcome.manifest.rev,
-        codeStatus: outcome.codeStatus,
-        queued: outcome.queued,
-      };
-    });
+          rev: outcome.manifest.rev,
+          codeStatus: outcome.codeStatus,
+          queued: outcome.queued,
+        };
+      });
+    } catch (err) {
+      this.lastRuntimeError = toErrorPayload(err);
+      return null;
+    }
   }
 
   async captureNow(agentId: string, paseo: PaseoApi) {
@@ -375,7 +410,9 @@ export class CapsuleSyncRuntime {
         rev: null,
         codeStatus: null,
         queued: false,
-        message: "Capture skipped (check Capsule Sync settings and secrets).",
+        message:
+          this.lastRuntimeError?.message ??
+          "Capture skipped (check Capsule Sync settings and secrets).",
       };
     }
     return {
@@ -388,18 +425,40 @@ export class CapsuleSyncRuntime {
     };
   }
 
-  async tryDrainQueue(options?: { sessionId?: UUID; force?: boolean }) {
-    await this.queue.load();
-    const store = this.createStore();
-    return this.queue.drain(store, {
-      sessionId: options?.sessionId,
-      force: options?.force,
-      signal: this.abortController.signal,
-    });
+  async tryDrainQueue(options?: { sessionId?: UUID; force?: boolean }): Promise<DrainResult> {
+    try {
+      await this.queue.load();
+      this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
+      const store = this.createStore();
+      const res = await this.queue.drain(store, {
+        sessionId: options?.sessionId,
+        force: options?.force,
+        signal: this.abortController.signal,
+        ancestry: this.ancestry,
+        trustedKeys: this.settings.trustedSigningKeys,
+      });
+      this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
+      if (res.lastError) {
+        this.lastRuntimeError = res.lastError;
+      } else if (res.published > 0) {
+        this.lastRuntimeError = null;
+      }
+      return res;
+    } catch (err) {
+      const payload = toErrorPayload(err);
+      this.lastRuntimeError = payload;
+      return {
+        attempted: 0,
+        published: 0,
+        remaining: this.queue.getEntries().length,
+        lastError: payload,
+      };
+    }
   }
 
   async listCapsules(input: { hostFilter?: HostId; limit?: number }) {
     await this.queue.load();
+    this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
     const warnings: string[] = [];
     const configIssues = validateActiveHostSettings(this.settings, {
       allowLoopbackHttp: this.allowLoopbackHttp,
@@ -428,7 +487,6 @@ export class CapsuleSyncRuntime {
       }
     }
 
-    // Also include pending local queued entries not yet published remotely.
     const pendingSessions = new Set<UUID>();
     for (const entry of this.queue.getEntries()) {
       pendingSessions.add(entry.sessionId);
@@ -454,6 +512,19 @@ export class CapsuleSyncRuntime {
         { pendingLocal, signal: this.abortController.signal },
       );
 
+      // Record verified non-rollback remote heads so future rollback attempts are detected.
+      if (
+        classification.relation !== "untrusted" &&
+        classification.relation !== "rollback_blocked"
+      ) {
+        if (localManifest && !pendingLocal) {
+          this.ancestry.recordAcceptedHead(localManifest);
+        }
+        if (peerManifest) {
+          this.ancestry.recordAcceptedHead(peerManifest);
+        }
+      }
+
       const primary =
         classification.relation === "peer_ahead" || !localManifest
           ? peerManifest ?? localManifest
@@ -461,7 +532,6 @@ export class CapsuleSyncRuntime {
       if (!primary) continue;
 
       if (input.hostFilter && primary.sourceHost !== input.hostFilter) {
-        // Still include if peer matches hostFilter in diverged state.
         const alt = primary.sourceHost === localHost ? peerManifest : localManifest;
         if (!alt || alt.sourceHost !== input.hostFilter) continue;
       }
@@ -487,6 +557,8 @@ export class CapsuleSyncRuntime {
       });
     }
 
+    await this.queue.persistAcceptedHeads(this.ancestry.exportAcceptedHeads()).catch(() => {});
+
     items.sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
     const limit = input.limit ?? 50;
     return {
@@ -500,6 +572,8 @@ export class CapsuleSyncRuntime {
     input: { sessionId: UUID; rev: Digest; sourceHost: HostId },
     paseo?: PaseoApi,
   ) {
+    await this.queue.load();
+    this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
     const store = this.createStore();
     const { manifest, capsule } = await loadAndDecryptRevision({
       store,
@@ -512,6 +586,9 @@ export class CapsuleSyncRuntime {
       signal: this.abortController.signal,
     });
 
+    this.ancestry.recordAcceptedHead(manifest);
+    await this.queue.persistAcceptedHeads(this.ancestry.exportAcceptedHeads()).catch(() => {});
+
     const warnings: string[] = [];
     const interrupted =
       capsule.lastTurn?.state === "interrupted" || capsule.lastTurn?.state === "active";
@@ -522,7 +599,9 @@ export class CapsuleSyncRuntime {
       warnings.push("Some sensitive or denied files were excluded from this code snapshot.");
     }
     if (capsule.codeBlockReason) {
-      warnings.push(`Code capture blocked (${capsule.codeBlockReason}). Conversation-only resume available.`);
+      warnings.push(
+        `Code capture blocked (${capsule.codeBlockReason}). Conversation-only resume available.`,
+      );
     }
 
     const repoCandidates = capsule.code
@@ -537,7 +616,9 @@ export class CapsuleSyncRuntime {
       : [];
 
     if (capsule.code && repoCandidates.length === 0) {
-      warnings.push("No matching local repository detected. Configure repoRootMap in settings or resume conversation-only.");
+      warnings.push(
+        "No matching local repository detected. Configure repoRootMap in settings or resume conversation-only.",
+      );
     }
 
     return {
@@ -662,7 +743,7 @@ export class CapsuleSyncRuntime {
       maxDailyPuts: this.settings.maxDailyPuts,
       circuitState: this.breaker.getCircuitState(),
       lastSyncAt: queueStatus.lastSyncAt,
-      lastError: queueStatus.lastError,
+      lastError: queueStatus.lastError ?? this.lastRuntimeError,
       divergedCount,
       latestPeer,
       configIssues,
@@ -710,7 +791,11 @@ export class CapsuleSyncRuntime {
       try {
         const store = this.createStore();
         await store.list("manifests/", undefined, this.abortController.signal);
-        checks.push({ name: "storage", ok: true, detail: `Connected to ${this.settings.backend} backend.` });
+        checks.push({
+          name: "storage",
+          ok: true,
+          detail: `Connected to ${this.settings.backend} backend.`,
+        });
       } catch (err) {
         checks.push({ name: "storage", ok: false, detail: toErrorPayload(err).message });
       }
@@ -754,43 +839,6 @@ export class CapsuleSyncRuntime {
       manifestSigningKey,
       signingPublicKey,
       signingKeyFingerprint,
-    };
-  }
-
-  async setSecret(name: SecretName, value: string | null) {
-    if (value === null) {
-      await this.secretStore.remove(name);
-      return {
-        saved: true,
-        present: false,
-        message: `Removed "${name}" from OS secret store.`,
-      };
-    }
-
-    let trimmed = value.trim();
-    if (name === "manifestSigningKey" && trimmed === "__GENERATE__") {
-      const kp = generateSigningKeyPair();
-      trimmed = kp.privateKeyPem;
-    }
-
-    if (name === "ageIdentity" && !/^AGE-SECRET-KEY-1[0-9A-Z]{58}$/.test(trimmed)) {
-      throw new CapsuleSyncError(
-        "INVALID_INPUT",
-        "age private identity must start with AGE-SECRET-KEY-1...",
-      );
-    }
-
-    const buf = Buffer.from(trimmed, "utf8");
-    try {
-      await this.secretStore.write(name, buf);
-    } finally {
-      buf.fill(0);
-    }
-
-    return {
-      saved: true,
-      present: true,
-      message: `Saved "${name}" securely in ${this.secretStore.kind}.`,
     };
   }
 

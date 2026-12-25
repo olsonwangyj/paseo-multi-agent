@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -8,6 +9,7 @@ import type { ResumeMode } from "../shared/rpc";
 import {
   capsuleResumeCardSchema,
   conversationCapsuleSchema,
+  MAX_CONVERSATION_BYTES,
   type CapsuleManifest,
   type ConversationCapsule,
   type Digest,
@@ -16,6 +18,7 @@ import {
 } from "../shared/schemas";
 import type { HostSettings } from "../shared/settings";
 import { formatResumeContext } from "./context";
+import { runGit } from "./git/exec";
 import { restoreCodeSnapshot } from "./git/restore";
 import type { RepositoryResolver } from "./repositories";
 import type { AgeCipher } from "./security/age";
@@ -108,7 +111,7 @@ export class ResumeIntentStore {
    * Checks `request.capabilities.appendSystemPrompt` and NEVER awaits writes to the opening agent.
    */
   prepareAgentOpen(request: PluginSessionOpenRequest): PluginSessionOpenRequest | undefined {
-    if (request.background) return undefined;
+    if (request.background || request.purpose !== "interactive") return undefined;
     const intentId = request.labels?.[RESUME_LABEL_KEY];
     if (!intentId) return undefined;
 
@@ -189,7 +192,10 @@ export async function loadAndDecryptRevision(params: {
   const identityBuf = await secretStore.read("ageIdentity");
   let plainBytes: Uint8Array;
   try {
-    plainBytes = await ageCipher.decrypt(convObj.body, identityBuf, { signal });
+    plainBytes = await ageCipher.decrypt(convObj.body, identityBuf, {
+      maxPlaintextBytes: MAX_CONVERSATION_BYTES,
+      signal,
+    });
   } finally {
     identityBuf.fill(0);
   }
@@ -289,6 +295,8 @@ export async function executeResumeTransaction(params: {
     }
 
     let worktreePath: string | null = null;
+    let restoredRepoPath: string | null = null;
+    let restoredBranchName: string | null = null;
     let agentCwd: string;
     let diffStat = "";
 
@@ -350,6 +358,8 @@ export async function executeResumeTransaction(params: {
       });
 
       worktreePath = restored.worktreePath;
+      restoredRepoPath = chosen.localPath;
+      restoredBranchName = restored.branchName;
       agentCwd = restored.workspaceCwd;
       diffStat = restored.diffStat;
     } else {
@@ -395,34 +405,63 @@ export async function executeResumeTransaction(params: {
       return headlessResult;
     }
 
-    // Select local provider (never inherit remote provider credentials or session state).
+    const cleanupOnCreateFailure = async () => {
+      params.intentStore.delete(intent.intentId);
+      if (worktreePath && restoredRepoPath) {
+        await runGit(["-C", restoredRepoPath, "worktree", "remove", "--force", worktreePath]).catch(
+          () => {},
+        );
+        await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+      }
+      if (restoredBranchName && restoredRepoPath) {
+        await runGit(["-C", restoredRepoPath, "branch", "-D", restoredBranchName]).catch(() => {});
+      }
+    };
+
+    // Select an available local provider (never inherit remote provider credentials or session state).
     let selectedProvider = params.provider ?? params.settings.resumeProvider ?? null;
     if (!selectedProvider) {
       try {
         const available = await params.paseo.providers.listAvailable();
-        const first = (available as { providers?: { id?: string; provider?: string }[] })?.providers?.[0];
-        selectedProvider = first?.id ?? first?.provider ?? "claude";
+        const ready = available.providers.find((p) => p.available === true);
+        selectedProvider = ready?.provider ?? null;
       } catch {
-        selectedProvider = "claude";
+        selectedProvider = null;
       }
     }
+    if (!selectedProvider) {
+      await cleanupOnCreateFailure();
+      throw new CapsuleSyncError(
+        "AGENT_CREATE_FAILED",
+        "No available local provider found on this host. Configure a provider in Paseo or set resumeProvider in Capsule Sync settings.",
+      );
+    }
 
-    const createdAgent = await params.paseo.agents.create({
-      idempotencyKey: `capsule-resume-${params.operationId}`,
-      cwd: agentCwd,
-      title: capsule.title,
-      config: {
-        provider: selectedProvider,
-      },
-      labels: {
-        [RESUME_LABEL_KEY]: intent.intentId,
-      },
-      metadata: {
-        "capsuleSync.sessionId": nextSessionId,
-        "capsuleSync.parentRev": params.mode === "fork" ? null : params.rev,
-        "capsuleSync.parentGeneration": params.mode === "fork" ? 0 : manifest.generation,
-      },
-    });
+    let createdAgent;
+    try {
+      createdAgent = await params.paseo.agents.create({
+        idempotencyKey: `capsule-resume-${params.operationId}`,
+        cwd: agentCwd,
+        title: capsule.title,
+        config: {
+          provider: selectedProvider,
+        },
+        labels: {
+          [RESUME_LABEL_KEY]: intent.intentId,
+        },
+        metadata: {
+          "capsuleSync.sessionId": nextSessionId,
+          "capsuleSync.parentRev": params.mode === "fork" ? null : params.rev,
+          "capsuleSync.parentGeneration": params.mode === "fork" ? 0 : manifest.generation,
+        },
+      });
+    } catch {
+      await cleanupOnCreateFailure();
+      throw new CapsuleSyncError(
+        "AGENT_CREATE_FAILED",
+        "Failed to create local resumed agent; restored worktree was cleaned up.",
+      );
+    }
 
     const excludedCount = capsule.code
       ? capsule.code.excluded.denied +

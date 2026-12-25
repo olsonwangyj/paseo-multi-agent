@@ -244,6 +244,16 @@ async function printStatus(store, hostId) {
   );
 }
 
+async function writeAndVerify(store, name, buf) {
+  await store.write(name, buf);
+  const readBack = await store.read(name);
+  if (!readBack || !Buffer.isBuffer(readBack) || !readBack.equals(buf)) {
+    if (readBack && Buffer.isBuffer(readBack)) readBack.fill(0);
+    throw new Error(`Round-trip secret store verification failed for "${name}".`);
+  }
+  readBack.fill(0);
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const statusOnly = args.includes("--status");
@@ -275,15 +285,21 @@ async function main() {
       rl.resume();
       if (accessKeyId) {
         const buf = Buffer.from(accessKeyId, "utf8");
-        await store.write("accessKeyId", buf);
-        buf.fill(0);
-        console.log("Saved R2 Access Key ID.");
+        try {
+          await writeAndVerify(store, "accessKeyId", buf);
+        } finally {
+          buf.fill(0);
+        }
+        console.log("Saved and verified R2 Access Key ID.");
       }
       if (secretAccessKey) {
         const buf = Buffer.from(secretAccessKey, "utf8");
-        await store.write("secretAccessKey", buf);
-        buf.fill(0);
-        console.log("Saved R2 Secret Access Key.");
+        try {
+          await writeAndVerify(store, "secretAccessKey", buf);
+        } finally {
+          buf.fill(0);
+        }
+        console.log("Saved and verified R2 Secret Access Key.");
       }
     }
 
@@ -294,23 +310,31 @@ async function main() {
     );
     if (ageChoice.toLowerCase() === "g") {
       const gen = await run("age-keygen", []);
-      if (gen.errCode === "ENOENT" || gen.code !== 0) {
-        console.error(
-          "age-keygen was not found on PATH. Install age first (brew install age / scoop install age).",
-        );
-      } else {
-        const text = gen.stdout.toString("utf8");
-        const pubMatch = /public key:\s*(age1[02-9ac-hj-np-z]{58})/.exec(text);
-        const privMatch = /(AGE-SECRET-KEY-1[0-9A-Z]{58})/.exec(text);
-        if (privMatch) {
-          const buf = Buffer.from(privMatch[1], "utf8");
-          await store.write("ageIdentity", buf);
-          buf.fill(0);
-          console.log("Saved newly generated age private identity to OS secret store.");
-          if (pubMatch) {
-            console.log(`Public age recipient (paste into Paseo Settings on BOTH hosts):\n  ${pubMatch[1]}`);
+      try {
+        if (gen.errCode === "ENOENT" || gen.code !== 0) {
+          console.error(
+            "age-keygen was not found on PATH. Install age first (brew install age / scoop install age).",
+          );
+        } else {
+          const text = gen.stdout.toString("utf8");
+          const pubMatch = /public key:\s*(age1[02-9ac-hj-np-z]{58})/.exec(text);
+          const privMatch = /(AGE-SECRET-KEY-1[0-9A-Z]{58})/.exec(text);
+          if (privMatch) {
+            const buf = Buffer.from(privMatch[1], "utf8");
+            try {
+              await writeAndVerify(store, "ageIdentity", buf);
+            } finally {
+              buf.fill(0);
+            }
+            console.log("Saved and verified newly generated age private identity in OS secret store.");
+            if (pubMatch) {
+              console.log(`Public age recipient (paste into Paseo Settings on BOTH hosts):\n  ${pubMatch[1]}`);
+            }
           }
         }
+      } finally {
+        gen.stdout.fill(0);
+        gen.stderr.fill(0);
       }
     } else if (ageChoice.toLowerCase() === "i") {
       rl.pause();
@@ -320,9 +344,12 @@ async function main() {
         console.error("Invalid age private identity format (expected AGE-SECRET-KEY-1...).");
       } else {
         const buf = Buffer.from(identity, "utf8");
-        await store.write("ageIdentity", buf);
-        buf.fill(0);
-        console.log("Saved imported age private identity to OS secret store.");
+        try {
+          await writeAndVerify(store, "ageIdentity", buf);
+        } finally {
+          buf.fill(0);
+        }
+        console.log("Saved and verified imported age private identity in OS secret store.");
       }
     }
 
@@ -337,11 +364,14 @@ async function main() {
         const { privateKey } = generateKeyPairSync("ed25519");
         const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
         const buf = Buffer.from(pem, "utf8");
-        await store.write("manifestSigningKey", buf);
-        buf.fill(0);
+        try {
+          await writeAndVerify(store, "manifestSigningKey", buf);
+        } finally {
+          buf.fill(0);
+        }
         const info = deriveSigningPublicInfo(pem);
         console.log(
-          `Generated host signing key (fingerprint ${info.fp}).\nPaste this public signing key into trustedSigningKeys.${hostId} on BOTH hosts:\n  ${info.pubB64Url}`,
+          `Generated and verified host signing key (fingerprint ${info.fp}).\nPaste this public signing key into trustedSigningKeys.${hostId} on BOTH hosts:\n  ${info.pubB64Url}`,
         );
       }
     } else {

@@ -45,6 +45,42 @@ export class RevisionAncestryTracker {
     this.cache.set(this.cacheKey(manifest.sessionId, manifest.rev), manifest);
   }
 
+  loadAcceptedHeads(
+    heads: Record<string, { rev: Digest; generation: number }>,
+  ): void {
+    for (const [key, value] of Object.entries(heads)) {
+      const prev = this.acceptedHeads.get(key);
+      if (!prev || value.generation >= prev.generation) {
+        this.acceptedHeads.set(key, { rev: value.rev, generation: value.generation });
+      }
+    }
+  }
+
+  exportAcceptedHeads(): Record<string, { rev: Digest; generation: number }> {
+    const out: Record<string, { rev: Digest; generation: number }> = {};
+    for (const [key, val] of this.acceptedHeads) {
+      out[key] = { rev: val.rev, generation: val.generation };
+    }
+    return out;
+  }
+
+  /**
+   * Returns true iff `ancestor.rev` is a strict signed ancestor of `descendant` (via verified revision chain).
+   */
+  async isStrictAncestor(
+    store: SnapshotStore,
+    trustedKeys: TrustedSigningKeys,
+    ancestor: CapsuleManifest,
+    descendant: CapsuleManifest,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (ancestor.sessionId !== descendant.sessionId) return false;
+    if (ancestor.rev === descendant.rev) return false;
+    const walk = await this.collectAncestors(store, trustedKeys, descendant, signal);
+    if (!walk.ok) return false;
+    return walk.ancestors.has(ancestor.rev);
+  }
+
   seedRevision(record: RevisionRecord): void {
     this.cache.set(this.cacheKey(record.sessionId, record.rev), record);
   }
