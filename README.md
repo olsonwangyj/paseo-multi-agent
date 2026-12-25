@@ -2,6 +2,13 @@
 
 Shared rules, prompts, skills, quota routing, and checklists for running multiple AI coding agents across a dual-machine setup (**macOS + Windows**) powered by **Paseo** and **Git Worktrees**.
 
+## Adaptive Three-Track Workflow
+Before editing code, the orchestrator emits a 4-line **Task Triage** (`Scope`, `Track`, `Routing`, `Plan`) and chooses the lightest track that fits the task's actual complexity:
+- **Track 0 — Direct Solo**: `<= 3` files, single module/layer, low risk (or empty-repo `git init` + initial commit bootstrap only). Enforces a hard mid-flight fuse if scope grows past 3 files / ~200 lines.
+- **Track 1 — Fast Track**: `4–8` files, single-subsystem feature, or `hard-dev` debugging -> 1 Paseo worker in an isolated Git Worktree (+ optional independent review).
+- **Track 2 — Full Pipeline**: New project/plugin/subsystem from scratch, cross-layer changes, `>= 9` files, or high-risk architecture -> `P0 architecture (read-only) -> parallel isolated worktree dev -> P1 review -> integration acceptance`.
+- **Expert Council (manual trigger only)**: 3-round blind multi-model debate via `.agents/skills/expert-council/SKILL.md`.
+
 ## Active Providers & Roles
 - **Antigravity (`agy`)** — Primary orchestrator (`gemini-4-neon`), fast simple coding (`gemini-helium`), deep long-form work (`gemini-4-carbon`), plus built-in 3p pool (`claude-opus-5-5`)
 - **Codex (`codex`)** — P0 architecture design (`gpt-6.3-astra`) and Expert Council panelist
@@ -14,7 +21,7 @@ All providers reuse local CLI subscriptions — no pay-as-you-go API fallback.
 
 ```text
 paseo-multi-agent/
-├── AGENTS.md                           # Shared rules, two-track workflow & English policy
+├── AGENTS.md                           # Shared rules, 3-track triage workflow & English policy
 ├── CLAUDE.md                           # Claude Code worker instructions
 ├── .agents/
 │   ├── rules/
@@ -25,25 +32,35 @@ paseo-multi-agent/
 ├── prompts/
 │   └── orchestrator-system-prompt.txt  # Concise system prompt for Paseo orchestrator
 ├── scripts/
-│   └── quota_router.py                 # Live quota & login-aware model picker CLI
+│   ├── quota_router.py                 # Live quota & login-aware model picker CLI
+│   └── install_global_router.py        # Installs global `quota-router` CLI & syncs Paseo profile
 └── docs/
     ├── dual-machine-checklist.md       # Setup, bidirectional dispatch, and trial runbook
     └── tasks/
         └── dual-machine-todo.md        # Live dual-machine progress tracker
 ```
 
+## Global Install & Profile Sync (Run Once Per Host)
+
+Install `quota-router` globally into `~/.paseo/bin` so it works from **any** repository directory, and sync `prompts/orchestrator-system-prompt.txt` into your local Paseo `orchestrator` profile:
+
+```bash
+# Install global `quota-router` command and sync Paseo's local orchestrator profile
+python3 scripts/install_global_router.py --sync-profile
+```
+
 ## Quick Commands
 
 ```bash
-# Check live quota pools, watermarks, and standalone Claude login detection
-python3 scripts/quota_router.py --status
+# Check live quota pools, watermarks, and standalone Claude login detection (from any directory)
+quota-router --status
 
 # Pick optimal provider/model for a task role (one-line output for orchestrator)
-python3 scripts/quota_router.py --role architecture
-python3 scripts/quota_router.py --role hard-dev
-python3 scripts/quota_router.py --role feature
-python3 scripts/quota_router.py --role simple-dev
-python3 scripts/quota_router.py --role council
+quota-router --role architecture
+quota-router --role hard-dev
+quota-router --role feature
+quota-router --role simple-dev
+quota-router --role council
 ```
 
 ## Multi-Machine Sync Principles

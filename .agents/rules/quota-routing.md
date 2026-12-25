@@ -1,6 +1,13 @@
 # Quota-Aware & Importance-Tiered Routing Policy
 
-> Implementation: `scripts/quota_router.py` (standard-library Python, zero external dependencies, works on macOS and Windows).
+> Implementation: `scripts/quota_router.py` (standard-library Python, zero external dependencies, works on macOS and Windows). Install globally once per host via `python3 scripts/install_global_router.py` so `quota-router` works from any repository directory.
+
+## 0. Cross-Repository Invocation
+Check routing in this fallback order so new or empty workspaces never silently skip quota routing:
+1. Global CLI on `PATH`: `quota-router --role <role>`
+2. Global script path: `python3 ~/.paseo/bin/quota_router.py --role <role>`
+3. Repo-local script (when inside `paseo-multi-agent`): `python3 scripts/quota_router.py --role <role>`
+4. Paseo MCP fallback: call `list_profiles` (returns live usage windows and all configured agent profiles directly without needing any local script path)
 
 ## 1. Core Principles
 - **Auto-detect standalone Claude login**: Run `claude auth status` locally. When `loggedIn` is `false`, treat standalone `claude` (`claude-fable-5-2`, `claude-opus-5-6`) as `0%` / unavailable automatically — no manual config switch required. Once signed in, it activates automatically.
@@ -45,4 +52,4 @@ For each observed pool, compute `headroom = min(remaining_5h_pct, remaining_wk_p
 
 ## 5. Anti-Thrashing Rule
 - Never swap providers mid-task unless an active session hits a hard rate limit.
-- Only query `scripts/quota_router.py` when starting a new task or recovering from a rate-limit stop.
+- Only query `quota-router` (or `list_profiles`) when starting a new Track 1/2 task or recovering from a rate-limit stop.
