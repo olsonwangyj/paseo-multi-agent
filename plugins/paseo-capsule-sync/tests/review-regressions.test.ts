@@ -9,7 +9,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import contributeServer from "../index.server";
 import * as rpcModule from "../shared/rpc";
 import type { CapsuleManifest, HostId, UnsignedCapsuleManifest, UUID } from "../shared/schemas";
-import { DEFAULT_HOST_SETTINGS, type HostSettings } from "../shared/settings";
+import { DEFAULT_HOST_SETTINGS, hostSettingsSchema, isAgePublicKey, type HostSettings } from "../shared/settings";
 import { executeCapturePipeline } from "../server/capture";
 import { runGit } from "../server/git/exec";
 import { captureCodeSnapshot } from "../server/git/snapshot";
@@ -661,5 +661,22 @@ describe("Review Regressions: Findings #1 - #7", () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it("supports age v1.4 post-quantum hybrid keys (age1pq1... and AGE-SECRET-KEY-PQ-1...)", () => {
+    const pqPub = "age1pq1" + "q".repeat(1952);
+    const pqPriv = "AGE-SECRET-KEY-PQ-1" + "Q".repeat(58);
+    assert.equal(pqPub.length, 1959);
+    assert.equal(pqPriv.length, 77);
+    assert.equal(isAgePublicKey(pqPub), true);
+
+    const parsed = hostSettingsSchema.parse({ agePublicKey: pqPub });
+    assert.equal(parsed.agePublicKey, pqPub);
+
+    const redacted = redactText(`pub=${pqPub}\npriv=${pqPriv}`);
+    assert.ok(redacted.text.includes(pqPub), "PQ public key must not be falsely redacted");
+    assert.ok(!redacted.text.includes(pqPriv), "PQ private key must be redacted");
+    assert.ok(redacted.text.includes(REDACTION_MARKER));
+    assert.ok(redacted.categories.includes("age_identity"));
   });
 });

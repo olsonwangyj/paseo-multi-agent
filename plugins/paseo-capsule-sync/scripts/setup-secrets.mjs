@@ -14,6 +14,10 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const SECRET_NAMES = ["ageIdentity", "accessKeyId", "secretAccessKey", "manifestSigningKey"];
+const AGE_PRIVATE_KEY_RE = /AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58}/;
+const AGE_PRIVATE_KEY_EXACT_RE = /^AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58}$/;
+const AGE_PUBLIC_KEY_RE = /age1(?:pq1[02-9ac-hj-np-z]{1900,2100}|[02-9ac-hj-np-z]{58})/;
+const AGE_PUBLIC_KEY_EXACT_RE = /^(?:age1[02-9ac-hj-np-z]{58}|age1pq1[02-9ac-hj-np-z]{1900,2100})$/;
 const KEYCHAIN_SERVICE = "paseo-capsule-sync";
 const DPAPI_FILE = join(homedir(), ".paseo", "paseo-capsule-sync.secrets.dpapi");
 
@@ -249,7 +253,7 @@ async function printStatus(store, hostId) {
         try {
           const text = buf.toString("utf8");
           if (name === "ageIdentity") {
-            formatValid[name] = /^AGE-SECRET-KEY-1[0-9A-Z]{58}$/.test(text.trim());
+            formatValid[name] = AGE_PRIVATE_KEY_EXACT_RE.test(text.trim());
           } else if (name === "manifestSigningKey") {
             formatValid[name] = text.includes("BEGIN PRIVATE KEY");
           } else {
@@ -364,8 +368,8 @@ async function main() {
           );
         } else {
           const text = gen.stdout.toString("utf8");
-          const pubMatch = /public key:\s*(age1[02-9ac-hj-np-z]{58})/.exec(text);
-          const privMatch = /(AGE-SECRET-KEY-1[0-9A-Z]{58})/.exec(text);
+          const pubMatch = new RegExp(`public key:\\s*(${AGE_PUBLIC_KEY_RE.source})`).exec(text);
+          const privMatch = AGE_PRIVATE_KEY_RE.exec(text);
           if (privMatch) {
             const buf = Buffer.from(privMatch[1], "utf8");
             try {
@@ -385,21 +389,21 @@ async function main() {
       }
     } else if (ageChoice.toLowerCase() === "i") {
       rl.pause();
-      const rawIdentity = await promptHidden("Paste AGE-SECRET-KEY-1... identity (hidden): ");
+      const rawIdentity = await promptHidden("Paste AGE-SECRET-KEY-... identity (hidden): ");
       rl.resume();
-      const extracted = /(AGE-SECRET-KEY-1[0-9A-Z]{58})/.exec(rawIdentity);
+      const extracted = AGE_PRIVATE_KEY_RE.exec(rawIdentity);
       if (!extracted) {
-        if (/^age1[02-9ac-hj-np-z]{58}$/.test(rawIdentity)) {
+        if (AGE_PUBLIC_KEY_EXACT_RE.test(rawIdentity)) {
           console.error(
-            "You pasted the PUBLIC key (age1...). Please paste the PRIVATE key starting with AGE-SECRET-KEY-1...",
+            "You pasted the PUBLIC key (age1...). Please paste the PRIVATE key starting with AGE-SECRET-KEY-1... or AGE-SECRET-KEY-PQ-1...",
           );
         } else {
           console.error(
-            `Invalid age private identity format (expected AGE-SECRET-KEY-1..., received length ${rawIdentity.length}).`,
+            `Invalid age private identity format (expected AGE-SECRET-KEY-1... or AGE-SECRET-KEY-PQ-1..., received length ${rawIdentity.length}).`,
           );
         }
       } else {
-        const identity = extracted[1];
+        const identity = extracted[0];
         const buf = Buffer.from(identity, "utf8");
         try {
           await writeAndVerify(store, "ageIdentity", buf);

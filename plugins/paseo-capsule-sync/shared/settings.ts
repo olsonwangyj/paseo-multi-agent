@@ -2,8 +2,9 @@ import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 import { digestSchema, hostIdSchema, MAX_BLOB_BYTES, MAX_CONTEXT_BYTES } from "./schemas";
 
-/** Matches standard age X25519 public recipients (Bech32 `age1...`, 62 chars). */
-export const AGE_PUBLIC_KEY_PATTERN = /^age1[02-9ac-hj-np-z]{58}$/;
+/** Matches classic X25519 (`age1...`, 62 chars) and age v1.3+ hybrid PQ (`age1pq1...`, ~1959 chars) public recipients. */
+export const AGE_PUBLIC_KEY_PATTERN =
+  /^(?:age1[02-9ac-hj-np-z]{58}|age1pq1[02-9ac-hj-np-z]{1900,2100})$/;
 
 /** Matches base64url-encoded Ed25519 SPKI DER public keys (44 bytes -> 59 unpadded chars). */
 export const ED25519_SPKI_BASE64URL_PATTERN = /^[A-Za-z0-9_-]{58,64}$/;
@@ -69,8 +70,8 @@ export const hostSettingsSchema = z.strictObject({
   localDirPath: z.string().max(1024).default(""),
   agePublicKey: z
     .string()
-    .max(128)
-    .refine((value) => value === "" || isAgePublicKey(value), "Invalid age public key (expected age1...)")
+    .max(4096)
+    .refine((value) => value === "" || isAgePublicKey(value), "Invalid age public key (expected age1... or age1pq1...)")
     .default(""),
   trustedSigningKeys: z
     .strictObject({

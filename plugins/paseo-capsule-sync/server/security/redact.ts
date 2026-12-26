@@ -35,7 +35,7 @@ const PATTERN_RULES: readonly PatternRule[] = [
   },
   {
     category: "age_identity",
-    regex: /\bAGE-SECRET-KEY-1[0-9A-Z]{58}\b/g,
+    regex: /\bAGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58}\b/g,
     replace: () => REDACTION_MARKER,
   },
   {
@@ -78,7 +78,7 @@ const PATTERN_RULES: readonly PatternRule[] = [
 // Exclude validated Git SHAs (40 or 64 hex), UUIDs, age public recipients, and placeholder tokens.
 const PURE_HEX_40_OR_64 = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const AGE_PUBLIC_RECIPIENT = /^age1[02-9ac-hj-np-z]{58}$/;
+const AGE_PUBLIC_RECIPIENT = /^(?:age1[02-9ac-hj-np-z]{58}|age1pq1[02-9ac-hj-np-z]{1900,2100})$/;
 const CANDIDATE_TOKEN_REGEX = /[A-Za-z0-9+/=_-]{24,512}/g;
 
 /**
