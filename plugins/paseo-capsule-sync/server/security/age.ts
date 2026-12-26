@@ -1,11 +1,59 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, chmod, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { CapsuleSyncError } from "../../shared/errors";
 import { MAX_BLOB_BYTES } from "../../shared/schemas";
 import { isAgePublicKey } from "../../shared/settings";
 import { defaultProcessRunner, type ProcessRunner } from "../process";
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Discovers the `age` executable in common OS install locations when a GUI-launched
+ * daemon (Windows Explorer cached PATH or macOS LaunchServices PATH) lacks it.
+ */
+async function discoverHostAgeBinary(): Promise<string | null> {
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
+    const packagesDir = join(localAppData, "Microsoft", "WinGet", "Packages");
+    candidates.push(join(localAppData, "Microsoft", "WinGet", "Links", "age.exe"));
+    try {
+      const entries = await readdir(packagesDir);
+      for (const entry of entries) {
+        if (entry.toLowerCase().startsWith("filosottile.age")) {
+          candidates.push(join(packagesDir, entry, "age", "age.exe"));
+          candidates.push(join(packagesDir, entry, "age.exe"));
+        }
+      }
+    } catch {
+      // WinGet packages folder absent; continue probing other locations.
+    }
+    candidates.push(join(homedir(), "scoop", "shims", "age.exe"));
+    candidates.push(join("C:\\Program Files", "age", "age.exe"));
+    candidates.push(join("C:\\ProgramData", "chocolatey", "bin", "age.exe"));
+  } else {
+    candidates.push("/opt/homebrew/bin/age");
+    candidates.push("/usr/local/bin/age");
+    candidates.push("/usr/bin/age");
+    candidates.push(join(homedir(), ".local", "bin", "age"));
+  }
+
+  for (const candidate of candidates) {
+    if (await fileExists(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
 
 export interface AgeCipherOptions {
   binary?: string;
@@ -24,7 +72,8 @@ export interface AgeAvailability {
 const DEFAULT_AGE_TIMEOUT_MS = 30_000;
 
 export class AgeCipher {
-  private readonly binary: string;
+  private binary: string;
+  private readonly allowFallbackDiscovery: boolean;
   private readonly runner: ProcessRunner;
   private readonly timeoutMs: number;
   private readonly maxOutputBytes: number;
@@ -32,14 +81,30 @@ export class AgeCipher {
 
   constructor(options: AgeCipherOptions = {}) {
     this.binary = options.binary ?? "age";
+    this.allowFallbackDiscovery = options.binary === undefined && options.runner === undefined;
     this.runner = options.runner ?? defaultProcessRunner;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_AGE_TIMEOUT_MS;
     this.maxOutputBytes = options.maxOutputBytes ?? MAX_BLOB_BYTES + 1_048_576;
     this.scratchBaseDir = options.scratchBaseDir ?? tmpdir();
   }
 
+  private async runAge(
+    args: string[],
+    runOptions: Parameters<ProcessRunner["run"]>[2],
+  ) {
+    let result = await this.runner.run(this.binary, args, runOptions);
+    if (result.spawnErrorCode === "ENOENT" && this.allowFallbackDiscovery && this.binary === "age") {
+      const discovered = await discoverHostAgeBinary();
+      if (discovered) {
+        this.binary = discovered;
+        result = await this.runner.run(this.binary, args, runOptions);
+      }
+    }
+    return result;
+  }
+
   async checkInstalled(signal?: AbortSignal): Promise<AgeAvailability> {
-    const result = await this.runner.run(this.binary, ["--version"], {
+    const result = await this.runAge(["--version"], {
       timeoutMs: 5_000,
       maxStdoutBytes: 4096,
       maxStderrBytes: 4096,
@@ -82,7 +147,7 @@ export class AgeCipher {
       throw new CapsuleSyncError("INVALID_INPUT", "Invalid age public recipient key.");
     }
     const maxBytes = options?.maxCiphertextBytes ?? this.maxOutputBytes;
-    const result = await this.runner.run(this.binary, ["--encrypt", "--recipient", trimmed], {
+    const result = await this.runAge(["--encrypt", "--recipient", trimmed], {
       stdin: plaintext,
       timeoutMs: this.timeoutMs,
       maxStdoutBytes: maxBytes,
@@ -142,7 +207,7 @@ export class AgeCipher {
       }
 
       const maxBytes = options?.maxPlaintextBytes ?? this.maxOutputBytes;
-      const result = await this.runner.run(this.binary, ["--decrypt", "--identity", "-", cipherPath], {
+      const result = await this.runAge(["--decrypt", "--identity", "-", cipherPath], {
         stdin: identityBuf,
         timeoutMs: this.timeoutMs,
         maxStdoutBytes: maxBytes,
