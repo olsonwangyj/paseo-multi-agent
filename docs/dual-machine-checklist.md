@@ -17,7 +17,7 @@ Use a non-sensitive test repository to validate **Mac -> Windows**, **Windows ->
   - [x] `mac`: `agy` (`1.6.1`), `claude` (`2.1.355`), `codex` (`0.179.0`), and `copilot` (`1.0.129`) installed and reported `available` in Paseo; `ANTHROPIC_API_KEY` is unset.
   - [ ] `mac`: Run individual CLI subscription smoke prompts on `claude`, `codex`, and `copilot` (Antigravity verified live).
   - [x] `rog`: `agy` (`1.6.2`), `codex` (`0.169.0`), `claude` (`2.1.352`), and `copilot` (`1.0.129`) installed and all 4 reported `available` in Paseo; `ANTHROPIC_API_KEY` & `OPENAI_API_KEY` are unset.
-  - [ ] `rog`: Sign in to `claude` after subscribing in Singapore (subscription-only, no API billing).
+  - [ ] `rog`: Sign in to `claude` once subscribed (subscription-only, no API billing).
 - [x] Pick **one** environment on Windows for Phase 1: either run everything (repos, CLIs, sign-in, and Paseo daemon) inside **WSL2** and connect the Windows desktop UI to it, or run everything natively on **Windows**. Do not run two Paseo daemons simultaneously across Windows and WSL2.
   - [x] `rog`: Native Windows selected (WSL2 stopped; single Paseo daemon).
 - [x] Independently `git clone` the same test repository on both machines and fetch remote tracking branches. Record each host's repo path, default branch, and base commit SHA. Never sync live `.git` directories with cloud drives or Syncthing.

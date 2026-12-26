@@ -1,6 +1,13 @@
 # Paseo Multi-Agent Workspace
 
-Shared rules, prompts, skills, quota routing, and checklists for running multiple AI coding agents across a dual-machine setup (**macOS + Windows**) powered by **Paseo** and **Git Worktrees**.
+Shared rules, prompts, skills, quota routing, checklists, and Paseo plugins for running multiple AI coding agents across a dual-machine setup (**macOS + Windows**) powered by **Paseo** and **Git Worktrees**.
+
+## Paseo Plugins
+
+- **[Capsule Sync (`plugins/paseo-capsule-sync`)](plugins/paseo-capsule-sync/README.md)** — Encrypted, serverless cross-machine handoff for Paseo conversations and 3-layer Git worktrees (Cloudflare R2 + `age` encryption + OS native secret stores + wake auto-restore).
+  ```bash
+  paseo plugin add git:olsonwangyj/paseo-multi-agent:plugins/paseo-capsule-sync
+  ```
 
 ## Adaptive Three-Track Workflow
 Before editing code, the orchestrator emits a 4-line **Task Triage** (`Scope`, `Track`, `Routing`, `Plan`) and chooses the lightest track that fits the task's actual complexity:
@@ -21,6 +28,7 @@ All providers reuse local CLI subscriptions — no pay-as-you-go API fallback.
 
 ```text
 paseo-multi-agent/
+├── LICENSE                             # MIT License
 ├── AGENTS.md                           # Shared rules, 3-track triage workflow & English policy
 ├── CLAUDE.md                           # Claude Code worker instructions
 ├── .agents/
@@ -29,12 +37,16 @@ paseo-multi-agent/
 │   └── skills/
 │       └── expert-council/
 │           └── SKILL.md                # 3-round blind multi-model debate & convergence skill
+├── plugins/
+│   └── paseo-capsule-sync/             # Encrypted serverless cross-machine handoff Paseo plugin
 ├── prompts/
 │   └── orchestrator-system-prompt.txt  # Concise system prompt for Paseo orchestrator
 ├── scripts/
 │   ├── quota_router.py                 # Live quota & login-aware model picker CLI
 │   └── install_global_router.py        # Installs global `quota-router` CLI & syncs Paseo profile
 └── docs/
+    ├── architecture/
+    │   └── capsule-sync.md             # P0 architecture spec for paseo-capsule-sync
     ├── dual-machine-checklist.md       # Setup, bidirectional dispatch, and trial runbook
     └── tasks/
         └── dual-machine-todo.md        # Live dual-machine progress tracker

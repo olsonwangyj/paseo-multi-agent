@@ -1,8 +1,15 @@
 {
   "id": "paseo-capsule-sync",
   "name": "Capsule Sync",
+  "description": "Encrypted, serverless cross-machine handoff for Paseo conversations and Git worktrees.",
   "media": [],
   "requirements": {
     "paseo": ">=0.22.4"
+  },
+  "translations": {
+    "zh-CN": {
+      "name": "跨机断点同步",
+      "description": "基于客户端加密与无服务器存储的 Paseo 跨机对话与 Git 工作区续聊插件。"
+    }
   }
 }

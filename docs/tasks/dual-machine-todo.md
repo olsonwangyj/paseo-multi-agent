@@ -7,7 +7,7 @@
 ## Current Status Summary
 
 - **Mac host (`mac`)**: Core Paseo + CLI setup is complete, built-in tools & orchestration are enabled, 6 Agent Profiles are configured, protected Relay + daemon password are verified live, **Mac -> ROG** connected host is **`online`** (`0.22.3`, full permissions including `workspace.read/write/manage`), and live control from **Paseo Mobile** is verified.
-- **Windows / ROG host (`rog`)**: Native Windows setup is complete (`paseo 0.22.3`, `agy 1.6.2`, `claude 2.1.352`, `codex 0.169.0`, `copilot 1.0.129` — all 4 providers reported `available`), Relay + built-in tools + orchestration + 6 matching Agent Profiles are enabled, `paseo-multi-agent` is synced on `main` and registered as a Paseo project, `scripts/quota_router.py` is verified on Windows, and **ROG -> Mac** connected host is configured with full permissions. *(Note: Claude subscription login is intentionally deferred until subscribing in Singapore — strictly subscription-only, zero API keys.)*
+- **Windows / ROG host (`rog`)**: Native Windows setup is complete (`paseo 0.22.3`, `agy 1.6.2`, `claude 2.1.352`, `codex 0.169.0`, `copilot 1.0.129` — all 4 providers reported `available`), Relay + built-in tools + orchestration + 6 matching Agent Profiles are enabled, `paseo-multi-agent` is synced on `main` and registered as a Paseo project, `scripts/quota_router.py` is verified on Windows, and **ROG -> Mac** connected host is configured with full permissions. *(Note: Claude subscription login is intentionally deferred until subscribed — strictly subscription-only, zero API keys.)*
 - **Next milestone**: Both hosts have completed local setup and Agent Profiles. Next up (when both hosts are awake): run Section 2 bidirectional subagent dispatch checks, mobile cellular/handoff verification, Mac CLI smoke prompts, and the E2E trial.
 
 ---
@@ -40,7 +40,7 @@
 - [x] Install all 4 CLIs on ROG and confirm `ANTHROPIC_API_KEY` & `OPENAI_API_KEY` are unset:
   - `agy` `1.6.2` (`antigravity` provider: `available`)
   - `codex` `0.169.0` (`codex` provider: `available`)
-  - `claude` `2.1.352` (`claude` provider: `available`; subscription login deferred until Singapore — strictly subscription-only, no API billing)
+  - `claude` `2.1.352` (`claude` provider: `available`; subscription login deferred until subscribed — strictly subscription-only, no API billing)
   - `copilot` `1.0.129` (`copilot` provider: `available`)
 - [x] Independently `git clone` `paseo-multi-agent` on ROG (via HTTPS), sync to `main`, and register as a Paseo project.
 - [x] Enable Relay (`daemon.relay.enabled = true`, `requireProtectedSecurity = true`), built-in tools (`daemon.tools.enabled = true`), and orchestration (`daemon.tools.groups.orchestration = true`) on ROG.
