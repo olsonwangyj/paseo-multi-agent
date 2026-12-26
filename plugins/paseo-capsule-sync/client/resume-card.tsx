@@ -37,10 +37,13 @@ export function CapsuleResumeCard({
       }}
     >
       <Text style={{ color: theme.colors.foreground, fontSize: baseFont, fontWeight: "600" }}>
-        Resumed from {data.sourceHost} · {age}
+        {data.autoRestored ? "Auto-restored" : "Resumed"} from {data.sourceHost} · {age}
         {data.sourceBranch ? ` · ${data.sourceBranch}` : ""}
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: smallFont }}>{codeLine}</Text>
+      {data.summary ? (
+        <Text style={{ color: theme.colors.foreground, fontSize: smallFont }}>{data.summary}</Text>
+      ) : null}
       {data.interrupted ? (
         <Text style={{ color: theme.colors.statusWarning, fontSize: smallFont }}>
           Previous turn was interrupted. Prior commands and tool calls were not replayed.

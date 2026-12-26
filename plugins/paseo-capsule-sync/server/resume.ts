@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import { truncateUtf8 } from "../shared/canonical";
 import { CapsuleSyncError, toErrorPayload } from "../shared/errors";
 import type { ResumeMode } from "../shared/rpc";
 import {
@@ -36,6 +37,7 @@ export interface PendingResumeIntent {
   revision: Digest;
   context: string;
   createdAtMs: number;
+  ttlMs: number;
   delivery: "pending" | "system-prompt" | "initial-prompt";
   consumed: boolean;
 }
@@ -69,6 +71,7 @@ export class ResumeIntentStore {
     sessionId: UUID;
     revision: Digest;
     context: string;
+    ttlMs?: number;
   }): PendingResumeIntent {
     this.pruneExpired();
     const intent: PendingResumeIntent = {
@@ -78,6 +81,7 @@ export class ResumeIntentStore {
       revision: params.revision,
       context: params.context,
       createdAtMs: Date.now(),
+      ttlMs: params.ttlMs ?? INTENT_TTL_MS,
       delivery: "pending",
       consumed: false,
     };
@@ -98,9 +102,9 @@ export class ResumeIntentStore {
   }
 
   private pruneExpired(): void {
-    const cutoff = Date.now() - INTENT_TTL_MS;
+    const now = Date.now();
     for (const [id, intent] of this.intents) {
-      if (intent.createdAtMs < cutoff) {
+      if (now - intent.createdAtMs > intent.ttlMs) {
         this.intents.delete(id);
       }
     }
@@ -117,7 +121,7 @@ export class ResumeIntentStore {
 
     const intent = this.intents.get(intentId);
     if (!intent || intent.consumed) return undefined;
-    if (Date.now() - intent.createdAtMs > INTENT_TTL_MS) {
+    if (Date.now() - intent.createdAtMs > intent.ttlMs) {
       this.intents.delete(intentId);
       return undefined;
     }
@@ -244,6 +248,8 @@ export async function executeResumeTransaction(params: {
   selectedRepoCandidateId?: string;
   provider?: string;
   acknowledgeWarnings: boolean;
+  autoRestored?: boolean;
+  intentTtlMs?: number;
   fallbackWorkspaceCwd?: string;
   signal?: AbortSignal;
 }): Promise<ResumeOperationResult> {
@@ -363,7 +369,7 @@ export async function executeResumeTransaction(params: {
       agentCwd = restored.workspaceCwd;
       diffStat = restored.diffStat;
     } else {
-      agentCwd = params.fallbackWorkspaceCwd ?? params.settings.restoreRoot.trim() ?? homedir();
+      agentCwd = params.fallbackWorkspaceCwd || params.settings.restoreRoot.trim() || homedir();
     }
 
     const currentOS: "darwin" | "win32" = process.platform === "win32" ? "win32" : "darwin";
@@ -386,6 +392,7 @@ export async function executeResumeTransaction(params: {
       sessionId: nextSessionId,
       revision: params.rev,
       context,
+      ttlMs: params.intentTtlMs,
     });
 
     if (!params.paseo) {
@@ -471,32 +478,70 @@ export async function executeResumeTransaction(params: {
         capsule.code.excluded.unsupported
       : 0;
 
-    const cardData = capsuleResumeCardSchema.parse({
-      sourceHost: manifest.sourceHost,
-      capturedAt: manifest.capturedAt,
-      revision: manifest.rev,
-      codeStatus: manifest.codeStatus,
-      interrupted,
-      excludedCount,
-      unpushedCommitCount: capsule.code?.unpushedCommitCount ?? 0,
-      sourceBranch: capsule.code?.sourceBranch ?? null,
-    });
+    const delivery =
+      intent.delivery === "system-prompt" ? "system-prompt" : "initial-prompt";
 
-    // Timeline append failure must not repeat agent creation or worktree restore.
+    let cardSummary: string | null = null;
+    if (params.autoRestored || delivery !== "system-prompt") {
+      const summaryParts: string[] = [];
+      if (capsule.objective.trim()) {
+        summaryParts.push(`Objective: ${capsule.objective.trim()}`);
+      }
+      if (capsule.summary.trim() && capsule.summary.trim() !== capsule.objective.trim()) {
+        summaryParts.push(capsule.summary.trim());
+      }
+      if (capsule.pendingItems.length > 0) {
+        summaryParts.push(`Pending: ${capsule.pendingItems.slice(0, 5).join("; ")}`);
+      }
+      if (summaryParts.length > 0) {
+        cardSummary = truncateUtf8(summaryParts.join("\n"), 1_500, "...");
+      }
+    }
+
+    // Timeline card serialization and append failure must NEVER fail the resume transaction
+    // after worktree creation and agent creation have already succeeded.
     try {
-      await params.paseo.agents.ref(createdAgent.id).timeline.append({
-        type: "plugin",
-        id: `capsule-resume-${params.operationId}`,
-        kind: "capsule-resume",
-        version: 1,
-        data: cardData,
-      });
+      const baseCard = {
+        sourceHost: manifest.sourceHost,
+        capturedAt: manifest.capturedAt,
+        revision: manifest.rev,
+        codeStatus: manifest.codeStatus,
+        interrupted,
+        excludedCount,
+        unpushedCommitCount: capsule.code?.unpushedCommitCount ?? 0,
+        sourceBranch: capsule.code?.sourceBranch ?? null,
+        autoRestored: Boolean(params.autoRestored),
+      };
+
+      let cardData: ReturnType<typeof capsuleResumeCardSchema.parse> | null = null;
+      const summaryBudgets = cardSummary !== null ? [1_500, 800, 300, 0] : [0];
+      for (const budget of summaryBudgets) {
+        const candidateSummary =
+          budget > 0 && cardSummary !== null ? truncateUtf8(cardSummary, budget, "...") : null;
+        const parsed = capsuleResumeCardSchema.safeParse({
+          ...baseCard,
+          summary: candidateSummary,
+        });
+        if (parsed.success) {
+          cardData = parsed.data;
+          break;
+        }
+      }
+
+      if (cardData) {
+        await params.paseo.agents.ref(createdAgent.id).timeline.append({
+          type: "plugin",
+          id: `capsule-resume-${params.operationId}`,
+          kind: "capsule-resume",
+          version: 1,
+          data: cardData,
+        });
+      } else {
+        warnings.push("Resumed agent created, but timeline summary card exceeded size limit.");
+      }
     } catch {
       warnings.push("Resumed agent created, but timeline summary card could not be appended.");
     }
-
-    const delivery =
-      intent.delivery === "system-prompt" ? "system-prompt" : "initial-prompt";
 
     const result: ResumeOperationResult = {
       ok: true,

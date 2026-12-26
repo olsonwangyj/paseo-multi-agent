@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type {
   PluginHookAgent,
+  PluginNotifications,
   PluginSessionOpenRequest,
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
@@ -21,6 +22,7 @@ import {
   validateActiveHostSettings,
   type HostSettings,
 } from "../shared/settings";
+import { AutoResumeCoordinator, type AutoResumePollResult } from "./auto-resume";
 import { executeCapturePipeline } from "./capture";
 import { runGit } from "./git/exec";
 import { RepositoryResolver } from "./repositories";
@@ -46,8 +48,13 @@ export interface CapsuleSyncRuntimeOptions {
   secretStore?: SecretStore;
   ageCipher?: AgeCipher;
   storeOverride?: SnapshotStore;
+  notifications?: PluginNotifications;
+  paseo?: PaseoApi;
   journalPath?: string;
   blobsDir?: string;
+  autoResumeStatePath?: string;
+  startupPollDelayMs?: number;
+  maxAutoRestoresPerPoll?: number;
   enableFsWatch?: boolean;
   allowLoopbackHttp?: boolean;
 }
@@ -77,9 +84,15 @@ export class CapsuleSyncRuntime {
   private readonly repoResolver: RepositoryResolver;
   private readonly intentStore: ResumeIntentStore;
   private readonly scheduler: CaptureScheduler;
+  private readonly autoResume: AutoResumeCoordinator;
+  private readonly startupPollDelayMs: number;
   private readonly agents = new Map<string, TrackedAgentState>();
   private readonly abortController = new AbortController();
+  private paseo?: PaseoApi;
+  private backgroundStarted = false;
   private drainTimer: ReturnType<typeof setInterval> | null = null;
+  private startupPollTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerPollTimer: ReturnType<typeof setInterval> | null = null;
   private lastRuntimeError: CapsuleErrorPayload | null = null;
 
   constructor(options: CapsuleSyncRuntimeOptions = {}) {
@@ -89,6 +102,8 @@ export class CapsuleSyncRuntime {
     this.ageCipher = options.ageCipher ?? new AgeCipher();
     this.storeOverride = options.storeOverride;
     this.allowLoopbackHttp = options.allowLoopbackHttp ?? false;
+    this.paseo = options.paseo;
+    this.startupPollDelayMs = options.startupPollDelayMs ?? 2_000;
 
     this.breaker = new BillingCircuitBreaker({
       maxDailyPuts: this.settings.maxDailyPuts,
@@ -111,14 +126,68 @@ export class CapsuleSyncRuntime {
         await this.captureTrackedAgent(agentId, "active", false);
       },
     });
+    this.autoResume = new AutoResumeCoordinator({
+      getSettings: () => this.settings,
+      allowLoopbackHttp: this.allowLoopbackHttp,
+      getSecretStore: () => this.secretStore,
+      ageCipher: this.ageCipher,
+      repoResolver: this.repoResolver,
+      intentStore: this.intentStore,
+      createStore: () => this.createStore(),
+      listCapsules: (input) => this.listCapsules(input),
+      notifications: options.notifications,
+      getPaseo: () => this.paseo,
+      signal: this.abortController.signal,
+      statePath: options.autoResumeStatePath,
+      maxRestoresPerPoll: options.maxAutoRestoresPerPoll,
+    });
   }
 
   hasActiveDrainTimer(): boolean {
     return this.drainTimer !== null;
   }
 
+  hasActivePeerPollTimer(): boolean {
+    return this.peerPollTimer !== null || this.startupPollTimer !== null;
+  }
+
+  attachPaseo(paseo?: PaseoApi): void {
+    if (!paseo) return;
+    const wasUnset = !this.paseo;
+    this.paseo = paseo;
+    if (
+      wasUnset &&
+      this.backgroundStarted &&
+      !this.abortController.signal.aborted &&
+      this.settings.enabled
+    ) {
+      void this.pollPeerCapsules().catch(() => {});
+    }
+  }
+
+  async pollPeerCapsules(paseoOverride?: PaseoApi): Promise<AutoResumePollResult> {
+    return this.autoResume.poll(paseoOverride);
+  }
+
+  private schedulePeerPolling(): void {
+    if (this.peerPollTimer) {
+      clearInterval(this.peerPollTimer);
+      this.peerPollTimer = null;
+    }
+    if (this.abortController.signal.aborted) return;
+
+    const intervalMs = Math.max(30, this.settings.peerPollIntervalSec) * 1000;
+    this.peerPollTimer = setInterval(() => {
+      if (this.abortController.signal.aborted) return;
+      if (this.settings.enabled) {
+        void this.pollPeerCapsules().catch(() => {});
+      }
+    }, intervalMs);
+  }
+
   startBackgroundDrain(): void {
     if (this.abortController.signal.aborted) return;
+    this.backgroundStarted = true;
 
     void this.queue
       .load()
@@ -145,17 +214,43 @@ export class CapsuleSyncRuntime {
         }
       }, 30_000);
     }
+
+    if (!this.startupPollTimer && !this.abortController.signal.aborted) {
+      this.startupPollTimer = setTimeout(() => {
+        this.startupPollTimer = null;
+        if (this.abortController.signal.aborted || !this.settings.enabled) return;
+        void this.pollPeerCapsules().catch(() => {});
+      }, this.startupPollDelayMs);
+    }
+
+    if (!this.peerPollTimer && !this.abortController.signal.aborted) {
+      this.schedulePeerPolling();
+    }
   }
 
   updateSettings(next: HostSettings): void {
+    const prevEnabled = this.settings.enabled;
+    const prevPollSec = this.settings.peerPollIntervalSec;
     const hostChanged = next.hostId !== this.settings.hostId;
     this.settings = next;
-    if (hostChanged && !this.customSecretStore) {
-      this.secretStore = createNativeSecretStore(next.hostId);
+    if (hostChanged) {
+      if (!this.customSecretStore) {
+        this.secretStore = createNativeSecretStore(next.hostId);
+      }
+      this.autoResume.onHostChanged(next.hostId);
     }
     this.breaker.setMaxDailyPuts(next.maxDailyPuts);
     this.queue.updateLimits(next.maxQueueBytes, next.maxBlobBytes);
     this.scheduler.updateIntervals(next.activeIntervalSec * 1000, next.debounceSec * 1000);
+
+    if (this.backgroundStarted && !this.abortController.signal.aborted) {
+      if (next.peerPollIntervalSec !== prevPollSec || !this.peerPollTimer) {
+        this.schedulePeerPolling();
+      }
+      if (next.enabled && (!prevEnabled || hostChanged)) {
+        void this.pollPeerCapsules().catch(() => {});
+      }
+    }
   }
 
   getSettings(): HostSettings {
@@ -844,9 +939,18 @@ export class CapsuleSyncRuntime {
 
   async dispose(): Promise<void> {
     this.abortController.abort();
+    this.backgroundStarted = false;
     if (this.drainTimer) {
       clearInterval(this.drainTimer);
       this.drainTimer = null;
+    }
+    if (this.startupPollTimer) {
+      clearTimeout(this.startupPollTimer);
+      this.startupPollTimer = null;
+    }
+    if (this.peerPollTimer) {
+      clearInterval(this.peerPollTimer);
+      this.peerPollTimer = null;
     }
     this.scheduler.dispose();
     this.intentStore.clear();

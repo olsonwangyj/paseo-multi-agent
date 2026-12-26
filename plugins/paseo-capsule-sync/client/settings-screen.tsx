@@ -236,6 +236,27 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             value={draft.captureUntracked}
             onValueChange={(captureUntracked) => setDraft({ ...draft, captureUntracked })}
           />
+          <SettingsSwitch
+            label="Auto-restore peer capsules on wake"
+            hint="Pre-restore unseen peer checkpoints into a fresh worktree and standby idle agent (no automatic LLM inference)."
+            value={draft.autoRestoreOnWake}
+            onValueChange={(autoRestoreOnWake) => setDraft({ ...draft, autoRestoreOnWake })}
+          />
+          <SettingsSwitch
+            label="Notify on peer capsules"
+            hint="Send native Paseo notifications when a peer capsule is auto-restored, available, unmapped, or diverged."
+            value={draft.notifyOnPeerCapsule}
+            onValueChange={(notifyOnPeerCapsule) => setDraft({ ...draft, notifyOnPeerCapsule })}
+          />
+          <SettingsInput
+            label="Peer poll interval (seconds)"
+            hint="Background interval for checking remote peer manifests (30-3600 seconds)."
+            initialValue={String(draft.peerPollIntervalSec)}
+            onChangeText={(val) => {
+              const n = Number.parseInt(val, 10);
+              if (Number.isFinite(n)) setDraft({ ...draft, peerPollIntervalSec: n });
+            }}
+          />
         </SettingsCard>
       </SettingsSection>
 

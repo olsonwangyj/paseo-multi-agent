@@ -312,6 +312,8 @@ export const capsuleResumeCardSchema = z
     excludedCount: z.number().int().min(0),
     unpushedCommitCount: z.number().int().min(0).default(0),
     sourceBranch: z.string().max(255).nullable().default(null),
+    autoRestored: z.boolean().default(false),
+    summary: z.string().max(2048).nullable().default(null),
   })
   .superRefine((data, ctx) => {
     if (utf8ByteLength(JSON.stringify(data)) > MAX_TIMELINE_CARD_BYTES) {

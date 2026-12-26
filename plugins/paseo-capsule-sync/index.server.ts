@@ -13,7 +13,9 @@ import { settingsDef } from "./shared/settings";
 import { CapsuleSyncRuntime } from "./server/runtime";
 
 export default function contribute(server: PluginServerContext) {
-  const runtime = new CapsuleSyncRuntime();
+  const runtime = new CapsuleSyncRuntime({
+    notifications: server.notifications,
+  });
   const settingsHandle = server.registerSettings(settingsDef);
   let disposed = false;
 
@@ -41,34 +43,60 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+    runtime.attachPaseo(paseo);
     runtime.onTurnBefore(agent, turnId, paseo);
   });
 
   const stopTurnAfter = server.addHook(
     "agent.turn.after",
     async ({ agent, turnId, outcome }, { paseo }) => {
+      runtime.attachPaseo(paseo);
       runtime.onTurnAfter(agent, turnId, outcome, paseo);
     },
   );
 
   const stopAgentClose = server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
+    runtime.attachPaseo(paseo);
     runtime.onAgentClose(agent, paseo);
   });
 
-  const stopAgentOpen = server.addHook("agent.open.before", async ({ request }) => {
+  const stopAgentOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
+    runtime.attachPaseo(paseo);
     return runtime.prepareAgentOpen(request);
   });
 
-  server.handle(listCapsulesRpc, async (input) => runtime.listCapsules(input));
-  server.handle(inspectCapsuleRpc, async (input, { paseo }) => runtime.inspectCapsule(input, paseo));
-  server.handle(captureNowRpc, async (input, { paseo }) => runtime.captureNow(input.agentId, paseo));
-  server.handle(resumeCapsuleRpc, async (input, { paseo }) => runtime.resumeCapsule(input, paseo));
-  server.handle(statusCapsuleRpc, async () => runtime.getStatus());
-  server.handle(retryCapsuleRpc, async (input) =>
-    runtime.tryDrainQueue({ sessionId: input.sessionId, force: true }),
-  );
-  server.handle(validateCapsuleRpc, async () => runtime.validateEnvironment());
-  server.handle(secretsStatusRpc, async () => runtime.getSecretsStatus());
+  server.handle(listCapsulesRpc, async (input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.listCapsules(input);
+  });
+  server.handle(inspectCapsuleRpc, async (input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.inspectCapsule(input, paseo);
+  });
+  server.handle(captureNowRpc, async (input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.captureNow(input.agentId, paseo);
+  });
+  server.handle(resumeCapsuleRpc, async (input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.resumeCapsule(input, paseo);
+  });
+  server.handle(statusCapsuleRpc, async (_input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.getStatus();
+  });
+  server.handle(retryCapsuleRpc, async (input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.tryDrainQueue({ sessionId: input.sessionId, force: true });
+  });
+  server.handle(validateCapsuleRpc, async (_input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.validateEnvironment();
+  });
+  server.handle(secretsStatusRpc, async (_input, { paseo }) => {
+    runtime.attachPaseo(paseo);
+    return runtime.getSecretsStatus();
+  });
 
   return async () => {
     disposed = true;
