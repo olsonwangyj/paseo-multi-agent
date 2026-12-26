@@ -679,4 +679,20 @@ describe("Review Regressions: Findings #1 - #7", () => {
     assert.ok(redacted.text.includes(REDACTION_MARKER));
     assert.ok(redacted.categories.includes("age_identity"));
   });
+
+  it("registers unique client slash command names (no duplicate /resume across contexts)", async () => {
+    const { registerSlashCommands } = await import("../client/commands");
+    const seen = new Set<string>();
+    const mockClient = {
+      addSlashCommand(cmd: { name: string }) {
+        assert.equal(seen.has(cmd.name), false, `Duplicate slash command registered: ${cmd.name}`);
+        seen.add(cmd.name);
+        return () => {};
+      },
+    };
+    const cleanup = registerSlashCommands(mockClient as unknown as Parameters<typeof registerSlashCommands>[0]);
+    assert.equal(seen.has("resume"), true);
+    assert.equal(seen.size, 1);
+    cleanup();
+  });
 });

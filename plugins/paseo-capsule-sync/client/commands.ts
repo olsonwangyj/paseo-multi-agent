@@ -7,17 +7,7 @@ export function registerSlashCommands(client: PluginClientContext): () => void {
     openScreen({ screenId: "resume", params });
   };
 
-  const stopAgent = client.addSlashCommand({
-    name: "resume",
-    description: "Open Capsule Sync to continue a conversation in a fresh worktree",
-    argumentHint: "[mac|rog]",
-    context: "agent",
-    onSubmit({ args, openScreen }) {
-      openResume(args, openScreen);
-    },
-  });
-
-  const stopWorkspace = client.addSlashCommand({
+  return client.addSlashCommand({
     name: "resume",
     description: "Open Capsule Sync to continue a conversation in a fresh worktree",
     argumentHint: "[mac|rog]",
@@ -26,9 +16,4 @@ export function registerSlashCommands(client: PluginClientContext): () => void {
       openResume(args, openScreen);
     },
   });
-
-  return () => {
-    stopAgent();
-    stopWorkspace();
-  };
 }
