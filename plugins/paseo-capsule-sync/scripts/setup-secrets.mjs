@@ -167,13 +167,22 @@ function promptQuestion(rl, question) {
   return new Promise((resolve) => rl.question(question, (ans) => resolve(ans.trim())));
 }
 
+/** Strip terminal ANSI CSI / bracketed-paste escape sequences (e.g. `\x1b[200~`...`\x1b[201~`). */
+function stripTerminalEscapes(text) {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+}
+
+function sanitizeSecretInput(raw) {
+  return stripTerminalEscapes(raw).trim().replace(/^["'](.*)["']$/, "$1").trim();
+}
+
 function promptHidden(question) {
   return new Promise((resolve) => {
     if (!process.stdin.isTTY) {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       rl.question(question, (ans) => {
         rl.close();
-        resolve(ans.trim());
+        resolve(sanitizeSecretInput(ans));
       });
       return;
     }
@@ -183,15 +192,30 @@ function promptHidden(question) {
     stdin.setRawMode(true);
     stdin.resume();
     let value = "";
+    let escBuffer = "";
+    let inEscape = false;
     const onData = (chunk) => {
       const str = chunk.toString("utf8");
       for (const ch of str) {
+        if (inEscape) {
+          escBuffer += ch;
+          if ((ch >= "@" && ch <= "~") || escBuffer.length > 32) {
+            inEscape = false;
+            escBuffer = "";
+          }
+          continue;
+        }
+        if (ch === "\x1b") {
+          inEscape = true;
+          escBuffer = "\x1b";
+          continue;
+        }
         if (ch === "\r" || ch === "\n") {
           stdin.setRawMode(Boolean(prevRaw));
           stdin.pause();
           stdin.removeListener("data", onData);
           process.stdout.write("\n");
-          resolve(value.trim());
+          resolve(sanitizeSecretInput(value));
           return;
         }
         if (ch === "\u0003") {
@@ -201,7 +225,7 @@ function promptHidden(question) {
         }
         if (ch === "\u007f" || ch === "\b") {
           if (value.length > 0) value = value.slice(0, -1);
-        } else {
+        } else if (ch >= " ") {
           value += ch;
         }
       }
@@ -210,10 +234,32 @@ function promptHidden(question) {
   });
 }
 
+function hasControlOrEscapeChars(text) {
+  return /\x1b|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text);
+}
+
 async function printStatus(store, hostId) {
   const status = {};
+  const formatValid = {};
   for (const name of SECRET_NAMES) {
     status[name] = await store.has(name);
+    if (status[name]) {
+      const buf = await store.read(name);
+      if (buf) {
+        try {
+          const text = buf.toString("utf8");
+          if (name === "ageIdentity") {
+            formatValid[name] = /^AGE-SECRET-KEY-1[0-9A-Z]{58}$/.test(text.trim());
+          } else if (name === "manifestSigningKey") {
+            formatValid[name] = text.includes("BEGIN PRIVATE KEY");
+          } else {
+            formatValid[name] = text.length > 0 && !hasControlOrEscapeChars(text) && !/\s/.test(text);
+          }
+        } finally {
+          buf.fill(0);
+        }
+      }
+    }
   }
   let signingPublicKey = null;
   let signingKeyFingerprint = null;
@@ -235,6 +281,7 @@ async function printStatus(store, hostId) {
         hostId,
         storeKind: store.kind,
         secretsPresent: status,
+        secretsFormatValid: formatValid,
         signingPublicKey,
         signingKeyFingerprint,
       },
@@ -338,11 +385,21 @@ async function main() {
       }
     } else if (ageChoice.toLowerCase() === "i") {
       rl.pause();
-      const identity = await promptHidden("Paste AGE-SECRET-KEY-1... identity (hidden): ");
+      const rawIdentity = await promptHidden("Paste AGE-SECRET-KEY-1... identity (hidden): ");
       rl.resume();
-      if (!/^AGE-SECRET-KEY-1[0-9A-Z]{58}$/.test(identity)) {
-        console.error("Invalid age private identity format (expected AGE-SECRET-KEY-1...).");
+      const extracted = /(AGE-SECRET-KEY-1[0-9A-Z]{58})/.exec(rawIdentity);
+      if (!extracted) {
+        if (/^age1[02-9ac-hj-np-z]{58}$/.test(rawIdentity)) {
+          console.error(
+            "You pasted the PUBLIC key (age1...). Please paste the PRIVATE key starting with AGE-SECRET-KEY-1...",
+          );
+        } else {
+          console.error(
+            `Invalid age private identity format (expected AGE-SECRET-KEY-1..., received length ${rawIdentity.length}).`,
+          );
+        }
       } else {
+        const identity = extracted[1];
         const buf = Buffer.from(identity, "utf8");
         try {
           await writeAndVerify(store, "ageIdentity", buf);
