@@ -190,6 +190,13 @@ export function routeForRole(
     (options.excluded ?? []).map((e) => canonicalModelKey(e.provider, e.model)),
   );
 
+  const pinsByKey = new Map(
+    (roleConfig?.pins ?? []).map((pin) => [
+      canonicalModelKey(pin.provider, pin.model),
+      pin,
+    ] as const),
+  );
+
   const modelsByKey = new Map<string, DiscoveredModel>();
   for (const m of catalog.models) {
     modelsByKey.set(canonicalModelKey(m.provider, m.model), m);
@@ -198,7 +205,7 @@ export function routeForRole(
   const skipped: SkippedModel[] = [];
   const eligibleMap = new Map<string, DiscoveredModel>();
 
-  for (const model of catalog.models) {
+  for (const model of modelsByKey.values()) {
     const key = canonicalModelKey(model.provider, model.model);
     if (globalExcluded.has(key)) {
       skipped.push({
@@ -244,7 +251,10 @@ export function routeForRole(
       continue;
     }
 
-    if (!meetsMinTier(model.tier, roleConfig?.minTier)) {
+    const effectiveMinTier =
+      pinsByKey.get(key)?.minTier ?? roleConfig?.minTier;
+
+    if (!meetsMinTier(model.tier, effectiveMinTier)) {
       skipped.push({
         provider: model.provider,
         model: model.model,
@@ -300,7 +310,11 @@ export function routeForRole(
 
   // 2. Append remaining eligible candidates in deterministic automatic order
   const automaticCandidates = Array.from(eligibleMap.values())
-    .filter((m) => !chosenKeys.has(canonicalModelKey(m.provider, m.model)))
+    .filter(
+      (m) =>
+        !chosenKeys.has(canonicalModelKey(m.provider, m.model)) &&
+        meetsMinTier(m.tier, roleConfig?.minTier),
+    )
     .sort(compareAutomaticCandidates);
 
   for (const candidate of automaticCandidates) {

@@ -18,9 +18,14 @@ const excludedSchema = z.array(modelRefSchema).max(512).default([]);
 export const minTierSchema = z.enum(["tight", "normal", "abundant"]);
 export type MinTier = z.output<typeof minTierSchema>;
 
+export const rolePinSchema = modelPickSchema.extend({
+  minTier: minTierSchema.optional(),
+});
+export type RolePin = z.output<typeof rolePinSchema>;
+
 export const roleConfigSchema = z.strictObject({
   id: roleIdSchema,
-  pins: z.array(modelPickSchema).max(64).default([]),
+  pins: z.array(rolePinSchema).max(64).default([]),
   excluded: excludedSchema,
   minTier: minTierSchema.optional(),
 });

@@ -368,3 +368,454 @@ test("Council routing never executes a council", async () => {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Strict pin minTier rejects model from both pinned pick and automatic fallback with a single diagnostic", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const catalog = makeCatalog([
+    makeModel({ provider: "claude", model: "opus-5-6", headroomPct: 45, tier: "normal" }),
+    makeModel({ provider: "antigravity", model: "neon", headroomPct: 35, tier: "normal" }),
+  ]);
+
+  // Case 1: Permissive role minTier ("tight") with strict pin ("abundant")
+  const permissiveRoleSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        minTier: "tight",
+        pins: [{ provider: "claude", model: "opus-5-6", minTier: "abundant" }],
+      },
+    ],
+  });
+  const res1 = routeForRole(catalog, permissiveRoleSettings, [], { role: "feature" }, nowMs);
+  assert.equal(res1.status, "selected");
+  assert.equal(res1.pick?.model, "neon");
+  assert.equal(res1.pick?.source, "automatic");
+  assert.equal(res1.fallback, null);
+  const opusSkips1 = res1.skipped.filter((s) => s.model === "opus-5-6");
+  assert.equal(opusSkips1.length, 1);
+  assert.equal(opusSkips1[0].reasonCode, "below_min_tier");
+
+  // Case 2: Unset role minTier with strict pin ("abundant")
+  const unsetRoleSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        pins: [{ provider: "claude", model: "opus-5-6", minTier: "abundant" }],
+      },
+    ],
+  });
+  const res2 = routeForRole(catalog, unsetRoleSettings, [], { role: "feature" }, nowMs);
+  assert.equal(res2.status, "selected");
+  assert.equal(res2.pick?.model, "neon");
+  assert.equal(res2.pick?.source, "automatic");
+  assert.equal(res2.fallback, null);
+  const opusSkips2 = res2.skipped.filter((s) => s.model === "opus-5-6");
+  assert.equal(opusSkips2.length, 1);
+  assert.equal(opusSkips2[0].reasonCode, "below_min_tier");
+});
+
+test("Strict pin minTier as the only model yields no-eligible-model with single below_min_tier", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const catalog = makeCatalog([
+    makeModel({ provider: "claude", model: "opus-5-6", headroomPct: 45, tier: "normal" }),
+  ]);
+  const settings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        pins: [{ provider: "claude", model: "opus-5-6", minTier: "abundant" }],
+      },
+    ],
+  });
+
+  const res = routeForRole(catalog, settings, [], { role: "feature" }, nowMs);
+  assert.equal(res.status, "no-eligible-model");
+  assert.equal(res.pick, null);
+  assert.equal(res.fallback, null);
+  assert.deepEqual(res.skipped, [
+    { provider: "claude", model: "opus-5-6", reasonCode: "below_min_tier" },
+  ]);
+});
+
+test("Loose pin minTier overrides stricter role minTier while unpinned tight models stay rejected", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const catalog = makeCatalog([
+    makeModel({ provider: "claude", model: "pinned-tight", headroomPct: 15, tier: "tight" }),
+    makeModel({ provider: "beta", model: "unpinned-tight", headroomPct: 20, tier: "tight" }),
+    makeModel({ provider: "gamma", model: "unpinned-normal", headroomPct: 45, tier: "normal" }),
+  ]);
+  const settings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        minTier: "normal",
+        pins: [{ provider: "claude", model: "pinned-tight", minTier: "tight" }],
+      },
+    ],
+  });
+
+  const res = routeForRole(catalog, settings, [], { role: "feature" }, nowMs);
+  assert.equal(res.status, "selected");
+  assert.equal(res.pick?.model, "pinned-tight");
+  assert.equal(res.pick?.source, "pinned");
+  assert.equal(res.fallback?.model, "unpinned-normal");
+  assert.equal(res.fallback?.source, "automatic");
+  assert.deepEqual(res.skipped, [
+    { provider: "beta", model: "unpinned-tight", reasonCode: "below_min_tier" },
+  ]);
+});
+
+test("Unconfigured pin inherits role minTier and exact tier boundaries pass", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+
+  // Inheritance: pin without minTier follows role.minTier ("normal")
+  const inheritSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        minTier: "normal",
+        pins: [{ provider: "alpha", model: "tight-m" }],
+      },
+    ],
+  });
+  const inheritRes = routeForRole(
+    makeCatalog([
+      makeModel({ provider: "alpha", model: "tight-m", headroomPct: 20, tier: "tight" }),
+      makeModel({ provider: "beta", model: "normal-m", headroomPct: 40, tier: "normal" }),
+    ]),
+    inheritSettings,
+    [],
+    { role: "feature" },
+    nowMs,
+  );
+  assert.equal(inheritRes.pick?.model, "normal-m");
+  assert.deepEqual(inheritRes.skipped, [
+    { provider: "alpha", model: "tight-m", reasonCode: "below_min_tier" },
+  ]);
+
+  // Exact boundaries for tight, normal, abundant
+  for (const tier of ["tight", "normal", "abundant"] as const) {
+    const boundarySettings = settingsSchema.parse({
+      roles: [
+        {
+          id: "feature",
+          pins: [{ provider: "alpha", model: "boundary-m", minTier: tier }],
+        },
+      ],
+    });
+    const boundaryRes = routeForRole(
+      makeCatalog([
+        makeModel({
+          provider: "alpha",
+          model: "boundary-m",
+          headroomPct: tier === "tight" ? 10 : tier === "normal" ? 25 : 60,
+          tier,
+        }),
+      ]),
+      boundarySettings,
+      [],
+      { role: "feature" },
+      nowMs,
+    );
+    assert.equal(boundaryRes.status, "selected");
+    assert.equal(boundaryRes.pick?.model, "boundary-m");
+    assert.equal(boundaryRes.pick?.source, "pinned");
+    assert.equal(boundaryRes.skipped.length, 0);
+  }
+});
+
+test("Real-world pin chain advances in order before automatic candidates", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const settings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        pins: [
+          { provider: "claude", model: "opus-5-6", minTier: "abundant" },
+          { provider: "antigravity", model: "neon", minTier: "normal" },
+          { provider: "claude", model: "sonnet-5-6", minTier: "tight" },
+          { provider: "antigravity", model: "helium", minTier: "tight" },
+        ],
+      },
+    ],
+  });
+
+  // opus-5-6 is normal (below abundant) -> advances to neon (normal) ahead of abundant automatic candidate
+  const catalog1 = makeCatalog([
+    makeModel({ provider: "claude", model: "opus-5-6", headroomPct: 50, tier: "normal" }),
+    makeModel({ provider: "antigravity", model: "neon", headroomPct: 35, tier: "normal" }),
+    makeModel({ provider: "claude", model: "sonnet-5-6", headroomPct: 18, tier: "tight" }),
+    makeModel({ provider: "antigravity", model: "helium", headroomPct: 15, tier: "tight" }),
+    makeModel({ provider: "other", model: "auto-abundant", headroomPct: 95, tier: "abundant" }),
+  ]);
+  const r1 = routeForRole(catalog1, settings, [], { role: "feature" }, nowMs);
+  assert.equal(r1.pick?.model, "neon");
+  assert.equal(r1.pick?.source, "pinned");
+  assert.equal(r1.fallback?.model, "sonnet-5-6");
+  assert.equal(r1.fallback?.source, "pinned");
+  assert.deepEqual(r1.skipped, [
+    { provider: "claude", model: "opus-5-6", reasonCode: "below_min_tier" },
+  ]);
+
+  // opus-5-6 normal, neon tight -> advances to sonnet-5-6 (tight), fallback helium (tight)
+  const catalog2 = makeCatalog([
+    makeModel({ provider: "claude", model: "opus-5-6", headroomPct: 50, tier: "normal" }),
+    makeModel({ provider: "antigravity", model: "neon", headroomPct: 20, tier: "tight" }),
+    makeModel({ provider: "claude", model: "sonnet-5-6", headroomPct: 18, tier: "tight" }),
+    makeModel({ provider: "antigravity", model: "helium", headroomPct: 15, tier: "tight" }),
+    makeModel({ provider: "other", model: "auto-abundant", headroomPct: 95, tier: "abundant" }),
+  ]);
+  const r2 = routeForRole(catalog2, settings, [], { role: "feature" }, nowMs);
+  assert.equal(r2.pick?.model, "sonnet-5-6");
+  assert.equal(r2.pick?.source, "pinned");
+  assert.equal(r2.fallback?.model, "helium");
+  assert.equal(r2.fallback?.source, "pinned");
+  assert.equal(r2.skipped.filter((s) => s.reasonCode === "below_min_tier").length, 2);
+});
+
+test("Unknown quota is allowed only when effective minTier is unset and exhausted is always quota_exhausted", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+
+  const unknownCatalog = makeCatalog([
+    makeModel({
+      provider: "alpha",
+      model: "unknown-m",
+      headroomPct: null,
+      tier: "unknown",
+      quotaConfidence: "unknown",
+    }),
+  ]);
+
+  // Unset effective minTier allows unknown
+  const allowedSettings = settingsSchema.parse({
+    roles: [{ id: "feature", pins: [{ provider: "alpha", model: "unknown-m" }] }],
+  });
+  const allowedRes = routeForRole(unknownCatalog, allowedSettings, [], { role: "feature" }, nowMs);
+  assert.equal(allowedRes.status, "selected");
+  assert.equal(allowedRes.pick?.model, "unknown-m");
+
+  // Explicit pin.minTier rejects unknown with below_min_tier
+  const strictPinSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        pins: [{ provider: "alpha", model: "unknown-m", minTier: "tight" }],
+      },
+    ],
+  });
+  const rejectedRes = routeForRole(unknownCatalog, strictPinSettings, [], { role: "feature" }, nowMs);
+  assert.equal(rejectedRes.status, "no-eligible-model");
+  assert.deepEqual(rejectedRes.skipped, [
+    { provider: "alpha", model: "unknown-m", reasonCode: "below_min_tier" },
+  ]);
+
+  // Exhausted always rejected with quota_exhausted even when pin.minTier is "tight"
+  const exhaustedCatalog = makeCatalog([
+    makeModel({ provider: "alpha", model: "exhausted-m", headroomPct: 5, tier: "exhausted" }),
+  ]);
+  const tightPinSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        pins: [{ provider: "alpha", model: "exhausted-m", minTier: "tight" }],
+      },
+    ],
+  });
+  const exhaustedRes = routeForRole(exhaustedCatalog, tightPinSettings, [], { role: "feature" }, nowMs);
+  assert.equal(exhaustedRes.status, "no-eligible-model");
+  assert.deepEqual(exhaustedRes.skipped, [
+    { provider: "alpha", model: "exhausted-m", reasonCode: "quota_exhausted" },
+  ]);
+});
+
+test("Rejection precedence, cooldowns, exclusions, and missing pin diagnostics are preserved with per-pin minTier", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const catalog = makeCatalog([
+    makeModel({ provider: "p-global", model: "m-global", headroomPct: 5, tier: "exhausted" }),
+    makeModel({ provider: "p-role", model: "m-role", headroomPct: 5, tier: "exhausted" }),
+    makeModel({ provider: "p-req", model: "m-req", headroomPct: 20, tier: "tight" }),
+    makeModel({ provider: "p-cool", model: "m-cool", headroomPct: 20, tier: "tight" }),
+    makeModel({ provider: "p-exh", model: "m-exh", headroomPct: 5, tier: "exhausted" }),
+    makeModel({
+      provider: "p-tier",
+      model: "m-tier",
+      headroomPct: 20,
+      tier: "tight",
+      thinkingOptions: [{ id: "low", label: "Low" }],
+    }),
+    makeModel({ provider: "p-ok", model: "m-ok", headroomPct: 80, tier: "abundant" }),
+  ]);
+  const cooldowns: Cooldown[] = [
+    {
+      scope: "provider",
+      key: "p-cool",
+      startedAt: "2026-06-01T11:55:00.000Z",
+      expiresAt: "2026-06-01T12:10:00.000Z",
+      reason: "rate-limit",
+    },
+  ];
+  const settings = settingsSchema.parse({
+    excluded: [{ provider: "p-global", model: "m-global" }],
+    roles: [
+      {
+        id: "feature",
+        excluded: [{ provider: "p-role", model: "m-role" }],
+        pins: [
+          { provider: "p-global", model: "m-global", minTier: "abundant" },
+          { provider: "p-req", model: "m-req", minTier: "abundant" },
+          { provider: "p-cool", model: "m-cool", minTier: "tight" },
+          { provider: "p-exh", model: "m-exh", minTier: "abundant" },
+          { provider: "p-tier", model: "m-tier", minTier: "abundant", thinkingOptionId: "invalid" },
+          { provider: "p-missing", model: "m-missing", minTier: "tight" },
+        ],
+      },
+    ],
+  });
+
+  const res = routeForRole(
+    catalog,
+    settings,
+    cooldowns,
+    { role: "feature", excluded: [{ provider: "p-req", model: "m-req" }] },
+    nowMs,
+  );
+
+  assert.equal(res.pick?.model, "m-ok");
+  const reasonByModel = new Map(res.skipped.map((s) => [s.model, s.reasonCode]));
+  assert.equal(reasonByModel.get("m-global"), "excluded_global");
+  assert.equal(reasonByModel.get("m-role"), "excluded_role");
+  assert.equal(reasonByModel.get("m-req"), "excluded_request");
+  assert.equal(reasonByModel.get("m-cool"), "cooldown_active");
+  assert.equal(reasonByModel.get("m-exh"), "quota_exhausted");
+  assert.equal(reasonByModel.get("m-tier"), "below_min_tier");
+  assert.equal(reasonByModel.get("m-missing"), "pinned_unavailable");
+  assert.equal(res.skipped.filter((s) => s.model === "m-missing").length, 1);
+});
+
+test("Invalid thinking option falls back to automatic only if model satisfies role.minTier", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+
+  // Case 1: Model satisfies role.minTier -> falls back to automatic with default thinking
+  const eligibleCatalog = makeCatalog([
+    makeModel({
+      provider: "alpha",
+      model: "normal-m",
+      headroomPct: 45,
+      tier: "normal",
+      thinkingOptions: [{ id: "low", label: "Low" }],
+      defaultThinkingOptionId: "low",
+    }),
+  ]);
+  const normalRoleSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        minTier: "normal",
+        pins: [{ provider: "alpha", model: "normal-m", thinkingOptionId: "removed" }],
+      },
+    ],
+  });
+  const r1 = routeForRole(eligibleCatalog, normalRoleSettings, [], { role: "feature" }, nowMs);
+  assert.equal(r1.status, "selected");
+  assert.equal(r1.pick?.model, "normal-m");
+  assert.equal(r1.pick?.source, "automatic");
+  assert.equal(r1.pick?.thinkingOptionId, "low");
+  assert.deepEqual(r1.skipped, [
+    { provider: "alpha", model: "normal-m", reasonCode: "invalid_thinking_option" },
+  ]);
+
+  // Case 2: Looser pin (tight under role.minTier normal) with invalid thinking MUST NOT leak into automatic
+  const loosePinCatalog = makeCatalog([
+    makeModel({
+      provider: "alpha",
+      model: "tight-m",
+      headroomPct: 18,
+      tier: "tight",
+      thinkingOptions: [{ id: "low", label: "Low" }],
+      defaultThinkingOptionId: "low",
+    }),
+  ]);
+  const loosePinSettings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        minTier: "normal",
+        pins: [
+          {
+            provider: "alpha",
+            model: "tight-m",
+            minTier: "tight",
+            thinkingOptionId: "removed",
+          },
+        ],
+      },
+    ],
+  });
+  const r2 = routeForRole(loosePinCatalog, loosePinSettings, [], { role: "feature" }, nowMs);
+  assert.equal(r2.status, "no-eligible-model");
+  assert.equal(r2.pick, null);
+  assert.equal(r2.fallback, null);
+  assert.deepEqual(r2.skipped, [
+    { provider: "alpha", model: "tight-m", reasonCode: "invalid_thinking_option" },
+  ]);
+});
+
+test("Duplicate catalog entries produce at most one skip diagnostic per canonical model key", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const dupModel = makeModel({ provider: "claude", model: "opus-5-6", headroomPct: 45, tier: "normal" });
+  const catalog = makeCatalog([
+    dupModel,
+    dupModel,
+    makeModel({ provider: "antigravity", model: "neon", headroomPct: 80, tier: "abundant" }),
+  ]);
+  const settings = settingsSchema.parse({
+    roles: [
+      {
+        id: "feature",
+        pins: [{ provider: "claude", model: "opus-5-6", minTier: "abundant" }],
+      },
+    ],
+  });
+
+  const res = routeForRole(catalog, settings, [], { role: "feature" }, nowMs);
+  assert.equal(res.pick?.model, "neon");
+  assert.deepEqual(res.skipped, [
+    { provider: "claude", model: "opus-5-6", reasonCode: "below_min_tier" },
+  ]);
+});
+
+test("Council role respects per-pin minTier while preserving family diversity", () => {
+  const nowMs = Date.parse("2026-06-01T12:00:00.000Z");
+  const catalog = makeCatalog([
+    makeModel({ provider: "claude", model: "opus-5-6", family: "claude", headroomPct: 45, tier: "normal" }),
+    makeModel({ provider: "claude", model: "sonnet-5-6", family: "claude", headroomPct: 35, tier: "normal" }),
+    makeModel({ provider: "antigravity", model: "neon", family: "gemini", headroomPct: 50, tier: "normal" }),
+    makeModel({ provider: "codex", model: "gpt-astra", family: "gpt", headroomPct: 18, tier: "tight" }),
+  ]);
+  const settings = settingsSchema.parse({
+    roles: [
+      {
+        id: "council",
+        minTier: "normal",
+        pins: [
+          { provider: "claude", model: "opus-5-6", minTier: "abundant" },
+          { provider: "codex", model: "gpt-astra", minTier: "tight" },
+        ],
+      },
+    ],
+  });
+
+  const res = routeForRole(catalog, settings, [], { role: "council" }, nowMs);
+  assert.equal(res.status, "selected");
+  assert.equal(res.panel?.length, 3);
+  // opus-5-6 rejected by pin minTier: abundant; gpt-astra allowed by pin minTier: tight
+  assert.deepEqual(
+    res.panel?.map((m) => m.model),
+    ["gpt-astra", "neon", "sonnet-5-6"],
+  );
+  // Family diversity preserved across all 3 selected panel members
+  assert.equal(new Set(res.panel?.map((m) => m.family)).size, 3);
+  assert.deepEqual(res.skipped, [
+    { provider: "claude", model: "opus-5-6", reasonCode: "below_min_tier" },
+  ]);
+});

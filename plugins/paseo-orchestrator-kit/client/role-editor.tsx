@@ -127,6 +127,15 @@ export function RoleEditor({
     });
   };
 
+  const setPinMinTier = (index: number, minTier: MinTier | undefined) => {
+    const nextPins = roleConfig.pins.map((pin, i) => {
+      if (i !== index) return pin;
+      const { minTier: _prev, ...rest } = pin;
+      return minTier === undefined ? rest : { ...rest, minTier };
+    });
+    upsertRole({ ...roleConfig, pins: nextPins });
+  };
+
   const addPin = (pick: ModelPick) => {
     const key = canonicalModelKey(pick.provider, pick.model);
     if (roleConfig.pins.some((p) => canonicalModelKey(p.provider, p.model) === key)) {
@@ -338,49 +347,85 @@ export function RoleEditor({
                       ? theme.colors.statusWarning
                       : theme.colors.border,
                     backgroundColor: theme.colors.surface2,
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
+                    gap: 6,
                   }}
                 >
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
-                      {idx + 1}. {key}
-                      {pin.thinkingOptionId ? ` [thinking: ${pin.thinkingOptionId}]` : ""}
-                    </Text>
-                    <Text
-                      style={{
-                        color: unavailable
-                          ? theme.colors.statusWarning
-                          : theme.colors.foregroundMuted,
-                        fontSize: sm,
-                      }}
-                    >
-                      {unavailable
-                        ? "Unavailable on this host (kept editable)"
-                        : `${discovered.tier} (${formatHeadroom(discovered.headroomPct)})`}
-                    </Text>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 8,
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
+                        {idx + 1}. {key}
+                        {pin.thinkingOptionId ? ` [thinking: ${pin.thinkingOptionId}]` : ""}
+                      </Text>
+                      <Text
+                        style={{
+                          color: unavailable
+                            ? theme.colors.statusWarning
+                            : theme.colors.foregroundMuted,
+                          fontSize: sm,
+                        }}
+                      >
+                        {unavailable
+                          ? "Unavailable on this host (kept editable)"
+                          : `${discovered.tier} (${formatHeadroom(discovered.headroomPct)})`}
+                      </Text>
+                    </View>
+                    <View style={{ flexDirection: "row", gap: 4 }}>
+                      <ActionChip
+                        label="Up"
+                        theme={theme}
+                        disabled={idx === 0}
+                        onPress={() => movePin(idx, -1)}
+                      />
+                      <ActionChip
+                        label="Down"
+                        theme={theme}
+                        disabled={idx === roleConfig.pins.length - 1}
+                        onPress={() => movePin(idx, 1)}
+                      />
+                      <ActionChip
+                        label="Remove"
+                        theme={theme}
+                        danger
+                        onPress={() => removePin(idx)}
+                      />
+                    </View>
                   </View>
-                  <View style={{ flexDirection: "row", gap: 4 }}>
-                    <ActionChip
-                      label="Up"
-                      theme={theme}
-                      disabled={idx === 0}
-                      onPress={() => movePin(idx, -1)}
-                    />
-                    <ActionChip
-                      label="Down"
-                      theme={theme}
-                      disabled={idx === roleConfig.pins.length - 1}
-                      onPress={() => movePin(idx, 1)}
-                    />
-                    <ActionChip
-                      label="Remove"
-                      theme={theme}
-                      danger
-                      onPress={() => removePin(idx)}
-                    />
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      gap: 4,
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+                      Min tier
+                    </Text>
+                    {(
+                      [
+                        { label: "Role default", value: undefined },
+                        { label: "Tight", value: "tight" },
+                        { label: "Normal", value: "normal" },
+                        { label: "Abundant", value: "abundant" },
+                      ] as const
+                    ).map((opt) => (
+                      <ActionChip
+                        key={opt.label}
+                        label={opt.label}
+                        theme={theme}
+                        active={pin.minTier === opt.value}
+                        onPress={() =>
+                          setPinMinTier(idx, opt.value as MinTier | undefined)
+                        }
+                      />
+                    ))}
                   </View>
                 </View>
               );
