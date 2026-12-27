@@ -1,4 +1,4 @@
-import type { PluginSettings, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginSettings } from "@getpaseo/plugin/server";
 import {
   DEFAULT_SETTINGS,
   settingsSchema,
@@ -9,6 +9,7 @@ export class SettingsManager {
   private current: OrchestratorSettings = DEFAULT_SETTINGS;
   private readonly listeners = new Set<(next: OrchestratorSettings) => void>();
   private unsubscribe: (() => void) | null = null;
+  private receivedLiveUpdate = false;
   private disposed = false;
 
   get(): OrchestratorSettings {
@@ -30,21 +31,25 @@ export class SettingsManager {
   }
 
   attach(handle: PluginSettings<typeof settingsSchema>): void {
-    const applyState = (state: PluginSettingsState<typeof settingsSchema>) => {
+    this.unsubscribe = handle.subscribe((state) => {
       if (this.disposed) return;
+      this.receivedLiveUpdate = true;
       if (state.status === "ready") {
         this.set(state.values);
       }
-    };
+    });
 
     void handle
       .read()
-      .then(applyState)
+      .then((state) => {
+        if (this.disposed || this.receivedLiveUpdate) return;
+        if (state.status === "ready") {
+          this.set(state.values);
+        }
+      })
       .catch(() => {
         // Keep safe DEFAULT_SETTINGS if initial read fails
       });
-
-    this.unsubscribe = handle.subscribe(applyState);
   }
 
   dispose(): void {
