@@ -43,16 +43,19 @@ export function ModelPicker({
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
 
-  const filteredModels = useMemo(() => {
+  const { filteredModels, totalMatching } = useMemo(() => {
     const models = catalog?.models ?? [];
     const q = query.trim().toLowerCase();
-    if (!q) return models.slice(0, 20);
-    return models
-      .filter((m) => {
-        const hay = `${m.provider}/${m.model} ${m.label} ${m.aliases.join(" ")} ${m.family}`.toLowerCase();
-        return hay.includes(q);
-      })
-      .slice(0, 20);
+    const matched = !q
+      ? models
+      : models.filter((m) => {
+          const hay = `${m.provider}/${m.model} ${m.label} ${m.aliases.join(" ")} ${m.family}`.toLowerCase();
+          return hay.includes(q);
+        });
+    return {
+      filteredModels: matched.slice(0, 20),
+      totalMatching: matched.length,
+    };
   }, [catalog?.models, query]);
 
   const erroredProviders = useMemo(
@@ -151,6 +154,12 @@ export function ModelPicker({
             />
           </View>
         </View>
+      ) : null}
+
+      {totalMatching > filteredModels.length ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+          Showing {filteredModels.length} of {totalMatching} matching models - refine search to narrow results.
+        </Text>
       ) : null}
 
       {filteredModels.length === 0 ? (

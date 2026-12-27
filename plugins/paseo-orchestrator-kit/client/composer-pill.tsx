@@ -25,7 +25,10 @@ function buildPillPresentation(status: KitStatus): {
   }
 
   if (status.activeCooldowns.length > 0) {
-    const soonest = status.activeCooldowns[0];
+    const sorted = [...status.activeCooldowns].sort(
+      (a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt),
+    );
+    const soonest = sorted[0];
     const label = `Cooldown ${formatMinutesUntil(soonest.expiresAt)}`;
     return {
       label,

@@ -14,7 +14,6 @@ import {
   ScrollView,
   SettingsAction,
   SettingsCard,
-  SettingsInput,
   SettingsRow,
   SettingsSection,
   SettingsSelect,
@@ -96,6 +95,59 @@ function AgentToggleChip({
   );
 }
 
+function ControlledField({
+  label,
+  hint,
+  value,
+  onChangeText,
+  placeholder,
+  error,
+  theme,
+}: {
+  label: string;
+  hint?: string;
+  value: string;
+  onChangeText: (text: string) => void;
+  placeholder?: string;
+  error?: string | null;
+  theme: PluginSurfaceProps["theme"];
+}) {
+  const sm = theme.fontSize?.sm ?? 12;
+  return (
+    <View style={{ paddingHorizontal: 12, paddingVertical: 8, gap: 4 }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
+        {label}
+      </Text>
+      {hint ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+          {hint}
+        </Text>
+      ) : null}
+      <TextInput
+        value={value}
+        onChangeText={onChangeText}
+        placeholder={placeholder}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        style={{
+          paddingHorizontal: 10,
+          paddingVertical: 8,
+          borderRadius: 6,
+          borderWidth: 1,
+          borderColor: error ? theme.colors.statusDanger : theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          color: theme.colors.foreground,
+          fontSize: sm,
+        }}
+      />
+      {error ? (
+        <Text style={{ color: theme.colors.statusDanger, fontSize: sm }}>
+          {error}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
 export function OrchestratorSettingsScreen({
   theme,
   layout,
@@ -115,14 +167,39 @@ export function OrchestratorSettingsScreen({
   });
 
   const [draft, setDraft] = useState<OrchestratorSettings | null>(null);
+  const [exhaustedText, setExhaustedText] = useState("10");
+  const [conserveText, setConserveText] = useState("25");
+  const [abundantText, setAbundantText] = useState("60");
+  const [roundSecondsText, setRoundSecondsText] = useState("90");
+  const [keepRunsText, setKeepRunsText] = useState("10");
+  const [branchesText, setBranchesText] = useState("main, master");
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
   const [showGlobalExcludePicker, setShowGlobalExcludePicker] = useState(false);
   const [showManualCouncilPicker, setShowManualCouncilPicker] = useState(false);
-  const [branchesText, setBranchesText] = useState("main, master");
+  const [showMappingPicker, setShowMappingPicker] = useState(false);
+
+  // Pool editor inputs
+  const [poolIdInput, setPoolIdInput] = useState("");
+  const [poolSourceInput, setPoolSourceInput] = useState("");
+  const [poolWindowsInput, setPoolWindowsInput] = useState("");
+  const [poolError, setPoolError] = useState<string | null>(null);
+
+  // Mapping editor inputs
+  const [mappingFamilyInput, setMappingFamilyInput] = useState("");
+  const [mappingPoolInput, setMappingPoolInput] = useState("");
+  const [mappingModeInput, setMappingModeInput] = useState("");
 
   useEffect(() => {
     if (settings.status === "ready") {
       setDraft(settings.values);
+      setExhaustedText(String(settings.values.thresholds.exhausted));
+      setConserveText(String(settings.values.thresholds.conserve));
+      setAbundantText(String(settings.values.thresholds.abundant));
+      setRoundSecondsText(String(settings.values.council.roundSeconds));
+      setKeepRunsText(String(settings.values.council.keepRuns));
       setBranchesText(settings.values.guards.protectedBranches.join(", "));
+      setFieldErrors({});
     }
   }, [settings.status, settings.status === "ready" ? settings.revision : null]);
 
@@ -187,24 +264,106 @@ export function OrchestratorSettingsScreen({
     return <Loading />;
   }
 
+  const parseNumberField = (
+    raw: string,
+    key: string,
+    label: string,
+    integer: boolean,
+    errors: Record<string, string>,
+  ): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      errors[key] = `${label} is required.`;
+      return null;
+    }
+    const parsed = integer ? Number(trimmed) : Number(trimmed);
+    if (!Number.isFinite(parsed) || (integer && !Number.isInteger(parsed))) {
+      errors[key] = `${label} must be a valid ${integer ? "whole " : ""}number.`;
+      return null;
+    }
+    return parsed;
+  };
+
   const handleSave = async () => {
+    const errors: Record<string, string> = {};
+    const exhausted = parseNumberField(
+      exhaustedText,
+      "exhausted",
+      "Exhausted threshold",
+      false,
+      errors,
+    );
+    const conserve = parseNumberField(
+      conserveText,
+      "conserve",
+      "Conserve threshold",
+      false,
+      errors,
+    );
+    const abundant = parseNumberField(
+      abundantText,
+      "abundant",
+      "Abundant threshold",
+      false,
+      errors,
+    );
+    const roundSeconds = parseNumberField(
+      roundSecondsText,
+      "roundSeconds",
+      "Round timeout",
+      true,
+      errors,
+    );
+    const keepRuns = parseNumberField(
+      keepRunsText,
+      "keepRuns",
+      "Recent run retention",
+      true,
+      errors,
+    );
+
     const protectedBranches = branchesText
       .split(",")
       .map((b) => b.trim())
       .filter(Boolean);
+    if (protectedBranches.length === 0) {
+      errors.protectedBranches = "Specify at least one protected branch.";
+    }
+
+    if (
+      Object.keys(errors).length > 0 ||
+      exhausted === null ||
+      conserve === null ||
+      abundant === null ||
+      roundSeconds === null ||
+      keepRuns === null
+    ) {
+      setFieldErrors(errors);
+      toast.error("Fix the highlighted numeric or branch fields before saving.");
+      return;
+    }
+
+    setFieldErrors({});
 
     const candidate: OrchestratorSettings = {
       ...draft,
+      thresholds: { exhausted, conserve, abundant },
+      council: {
+        ...draft.council,
+        roundSeconds,
+        keepRuns,
+      },
       guards: {
         ...draft.guards,
-        protectedBranches:
-          protectedBranches.length > 0 ? protectedBranches : ["main", "master"],
+        protectedBranches,
       },
     };
 
     const parsed = settingsSchema.safeParse(candidate);
     if (!parsed.success) {
-      toast.error(parsed.error.issues[0]?.message ?? "Invalid settings configuration.");
+      toast.error(
+        parsed.error.issues[0]?.message ?? "Invalid settings configuration.",
+      );
       return;
     }
 
@@ -214,10 +373,35 @@ export function OrchestratorSettingsScreen({
       void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
     } else {
       toast.error(
-        settings.saveError ??
-          "Failed to save settings (possible revision conflict; reload and retry).",
+        "Failed to save settings. See the banner above to reload if a revision conflict occurred.",
       );
     }
+  };
+
+  const handleAddPool = () => {
+    const id = poolIdInput.trim();
+    const sourceId = poolSourceInput.trim();
+    const windows = poolWindowsInput
+      .split(",")
+      .map((w) => w.trim())
+      .filter(Boolean);
+
+    if (!id || !sourceId) {
+      setPoolError("Pool ID and usage source ID are required.");
+      return;
+    }
+    if (draft.pools.some((p) => p.id === id)) {
+      setPoolError(`Pool '${id}' already exists.`);
+      return;
+    }
+    setPoolError(null);
+    setDraft({
+      ...draft,
+      pools: [...draft.pools, { id, sourceId, windows }],
+    });
+    setPoolIdInput("");
+    setPoolSourceInput("");
+    setPoolWindowsInput("");
   };
 
   const catalog = catalogQuery.data;
@@ -230,6 +414,37 @@ export function OrchestratorSettingsScreen({
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{ padding, gap: 20 }}
     >
+      {/* Reactive saveError banner (avoids stale closure reads after await settings.save) */}
+      {settings.saveError ? (
+        <View
+          style={{
+            padding: 12,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+            backgroundColor: theme.colors.surface1,
+            gap: 8,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.statusDanger,
+              fontSize: sm,
+              fontWeight: "600",
+            }}
+          >
+            Save error: {settings.saveError}
+          </Text>
+          <View style={{ alignSelf: "flex-start" }}>
+            <ActionChip
+              label="Reload settings"
+              theme={theme}
+              onPress={() => void settings.reload()}
+            />
+          </View>
+        </View>
+      ) : null}
+
       {/* 1. General & Quota Thresholds */}
       <SettingsSection title="General & Quota Thresholds">
         <SettingsCard>
@@ -239,47 +454,29 @@ export function OrchestratorSettingsScreen({
             value={draft.showPill}
             onValueChange={(showPill) => setDraft({ ...draft, showPill })}
           />
-          <SettingsInput
+          <ControlledField
             label="Exhausted threshold (%)"
             hint="Below this percentage, models are treated as exhausted (default: 10)."
-            initialValue={String(draft.thresholds.exhausted)}
-            onChangeText={(v) => {
-              const n = Number(v);
-              if (Number.isFinite(n)) {
-                setDraft({
-                  ...draft,
-                  thresholds: { ...draft.thresholds, exhausted: n },
-                });
-              }
-            }}
+            value={exhaustedText}
+            onChangeText={setExhaustedText}
+            error={fieldErrors.exhausted}
+            theme={theme}
           />
-          <SettingsInput
+          <ControlledField
             label="Conserve / tight threshold (%)"
             hint="Below this percentage, quota is classified as tight (default: 25)."
-            initialValue={String(draft.thresholds.conserve)}
-            onChangeText={(v) => {
-              const n = Number(v);
-              if (Number.isFinite(n)) {
-                setDraft({
-                  ...draft,
-                  thresholds: { ...draft.thresholds, conserve: n },
-                });
-              }
-            }}
+            value={conserveText}
+            onChangeText={setConserveText}
+            error={fieldErrors.conserve}
+            theme={theme}
           />
-          <SettingsInput
+          <ControlledField
             label="Abundant threshold (%)"
             hint="At or above this percentage, quota is classified as abundant (default: 60)."
-            initialValue={String(draft.thresholds.abundant)}
-            onChangeText={(v) => {
-              const n = Number(v);
-              if (Number.isFinite(n)) {
-                setDraft({
-                  ...draft,
-                  thresholds: { ...draft.thresholds, abundant: n },
-                });
-              }
-            }}
+            value={abundantText}
+            onChangeText={setAbundantText}
+            error={fieldErrors.abundant}
+            theme={theme}
           />
         </SettingsCard>
       </SettingsSection>
@@ -381,7 +578,271 @@ export function OrchestratorSettingsScreen({
         </SettingsCard>
       </SettingsSection>
 
-      {/* 3. Expert Council */}
+      {/* 3. Custom Quota Pools & Model Mappings */}
+      <SettingsSection title="Quota Pools & Model Mappings">
+        <SettingsCard>
+          <View style={{ padding: 12, gap: 10 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
+              Custom quota pools ({draft.pools.length})
+            </Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+              Map a Paseo usage source ID and optional window IDs to a reusable quota pool.
+            </Text>
+
+            {draft.pools.map((pool) => (
+              <View
+                key={pool.id}
+                style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  padding: 8,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  gap: 8,
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: sm, flex: 1 }}>
+                  {pool.id}: source={pool.sourceId}
+                  {pool.windows.length > 0 ? ` · windows=[${pool.windows.join(", ")}]` : ""}
+                </Text>
+                <ActionChip
+                  label="Remove"
+                  theme={theme}
+                  danger
+                  onPress={() => {
+                    const nextPools = draft.pools.filter((p) => p.id !== pool.id);
+                    const nextMappings = draft.mappings.map((m) =>
+                      m.pool === pool.id ? { ...m, pool: undefined } : m,
+                    );
+                    setDraft({ ...draft, pools: nextPools, mappings: nextMappings });
+                  }}
+                />
+              </View>
+            ))}
+
+            <View style={{ gap: 6 }}>
+              <TextInput
+                value={poolIdInput}
+                onChangeText={setPoolIdInput}
+                placeholder="Pool ID (e.g. primary-pool)"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  color: theme.colors.foreground,
+                  fontSize: sm,
+                }}
+              />
+              <TextInput
+                value={poolSourceInput}
+                onChangeText={setPoolSourceInput}
+                placeholder="Usage source ID (providerId from Paseo usage)"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  color: theme.colors.foreground,
+                  fontSize: sm,
+                }}
+              />
+              <TextInput
+                value={poolWindowsInput}
+                onChangeText={setPoolWindowsInput}
+                placeholder="Optional window IDs (comma-separated)"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  color: theme.colors.foreground,
+                  fontSize: sm,
+                }}
+              />
+              {poolError ? (
+                <Text style={{ color: theme.colors.statusDanger, fontSize: sm }}>
+                  {poolError}
+                </Text>
+              ) : null}
+              <View style={{ alignSelf: "flex-start" }}>
+                <ActionChip label="Add pool" theme={theme} onPress={handleAddPool} />
+              </View>
+            </View>
+          </View>
+
+          <View
+            style={{
+              padding: 12,
+              gap: 10,
+              borderTopWidth: 1,
+              borderTopColor: theme.colors.border,
+            }}
+          >
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "space-between",
+                alignItems: "center",
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
+                Model mappings ({draft.mappings.length})
+              </Text>
+              <ActionChip
+                label={showMappingPicker ? "Close picker" : "Add model mapping"}
+                theme={theme}
+                active={showMappingPicker}
+                onPress={() => setShowMappingPicker((v) => !v)}
+              />
+            </View>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
+              Override inferred model family, assign a custom quota pool, or specify a read-only council session mode per model.
+            </Text>
+
+            {draft.mappings.map((map) => {
+              const key = canonicalModelKey(map.provider, map.model);
+              return (
+                <View
+                  key={key}
+                  style={{
+                    flexDirection: "row",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    padding: 8,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    gap: 8,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: sm, flex: 1 }}>
+                    {key}
+                    {map.family ? ` · family=${map.family}` : ""}
+                    {map.pool ? ` · pool=${map.pool}` : ""}
+                    {map.councilModeId ? ` · mode=${map.councilModeId}` : ""}
+                  </Text>
+                  <ActionChip
+                    label="Remove"
+                    theme={theme}
+                    danger
+                    onPress={() =>
+                      setDraft({
+                        ...draft,
+                        mappings: draft.mappings.filter(
+                          (m) => canonicalModelKey(m.provider, m.model) !== key,
+                        ),
+                      })
+                    }
+                  />
+                </View>
+              );
+            })}
+
+            {showMappingPicker ? (
+              <View style={{ gap: 8 }}>
+                <TextInput
+                  value={mappingFamilyInput}
+                  onChangeText={setMappingFamilyInput}
+                  placeholder="Optional family override (e.g. family-a)"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    color: theme.colors.foreground,
+                    fontSize: sm,
+                  }}
+                />
+                <TextInput
+                  value={mappingPoolInput}
+                  onChangeText={setMappingPoolInput}
+                  placeholder="Optional pool ID (must match a configured pool above)"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    color: theme.colors.foreground,
+                    fontSize: sm,
+                  }}
+                />
+                <TextInput
+                  value={mappingModeInput}
+                  onChangeText={setMappingModeInput}
+                  placeholder="Optional councilModeId (e.g. plan)"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    color: theme.colors.foreground,
+                    fontSize: sm,
+                  }}
+                />
+                <ModelPicker
+                  catalog={catalog}
+                  theme={theme}
+                  allowThinkingOption={false}
+                  selectedKeys={draft.mappings.map((m) =>
+                    canonicalModelKey(m.provider, m.model),
+                  )}
+                  onSelect={(pick) => {
+                    const family = mappingFamilyInput.trim() || undefined;
+                    const pool = mappingPoolInput.trim() || undefined;
+                    const councilModeId = mappingModeInput.trim() || undefined;
+                    if (pool && !draft.pools.some((p) => p.id === pool)) {
+                      toast.error(`Unknown quota pool '${pool}'. Add the pool first.`);
+                      return;
+                    }
+                    setDraft({
+                      ...draft,
+                      mappings: [
+                        ...draft.mappings,
+                        {
+                          provider: pick.provider,
+                          model: pick.model,
+                          ...(family ? { family } : {}),
+                          ...(pool ? { pool } : {}),
+                          ...(councilModeId ? { councilModeId } : {}),
+                        },
+                      ],
+                    });
+                    setMappingFamilyInput("");
+                    setMappingPoolInput("");
+                    setMappingModeInput("");
+                    setShowMappingPicker(false);
+                  }}
+                />
+              </View>
+            ) : null}
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* 4. Expert Council */}
       <SettingsSection title="Expert Council (Manual Trigger Only)">
         <SettingsCard>
           <SettingsSwitch
@@ -390,6 +851,17 @@ export function OrchestratorSettingsScreen({
             value={draft.council.enabled}
             onValueChange={(enabled) =>
               setDraft({ ...draft, council: { ...draft.council, enabled } })
+            }
+          />
+          <SettingsSwitch
+            label="Pre-approve billing for direct /council dispatch"
+            hint="When enabled, /council <question> starts immediately without pausing on the Dashboard approval screen. Keep disabled to review selected providers and potential billing before every dispatch."
+            value={draft.council.preapprovedBilling}
+            onValueChange={(preapprovedBilling) =>
+              setDraft({
+                ...draft,
+                council: { ...draft.council, preapprovedBilling },
+              })
             }
           />
           <SettingsSelect
@@ -534,33 +1006,21 @@ export function OrchestratorSettingsScreen({
               })
             }
           />
-          <SettingsInput
+          <ControlledField
             label="Round timeout (seconds)"
             hint="Absolute deadline per debate round (15-300 seconds)."
-            initialValue={String(draft.council.roundSeconds)}
-            onChangeText={(v) => {
-              const n = Number.parseInt(v, 10);
-              if (Number.isFinite(n)) {
-                setDraft({
-                  ...draft,
-                  council: { ...draft.council, roundSeconds: n },
-                });
-              }
-            }}
+            value={roundSecondsText}
+            onChangeText={setRoundSecondsText}
+            error={fieldErrors.roundSeconds}
+            theme={theme}
           />
-          <SettingsInput
+          <ControlledField
             label="Recent run retention"
             hint="Number of completed council runs kept in ~/.paseo/orchestrator-kit-state.json (0-50)."
-            initialValue={String(draft.council.keepRuns)}
-            onChangeText={(v) => {
-              const n = Number.parseInt(v, 10);
-              if (Number.isFinite(n)) {
-                setDraft({
-                  ...draft,
-                  council: { ...draft.council, keepRuns: n },
-                });
-              }
-            }}
+            value={keepRunsText}
+            onChangeText={setKeepRunsText}
+            error={fieldErrors.keepRuns}
+            theme={theme}
           />
           <SettingsAction
             label="Clear council history"
@@ -572,7 +1032,7 @@ export function OrchestratorSettingsScreen({
         </SettingsCard>
       </SettingsSection>
 
-      {/* 4. Workflow Instructions */}
+      {/* 5. Workflow Instructions */}
       <SettingsSection title="Workflow Instructions">
         <SettingsCard>
           <SettingsSelect
@@ -690,7 +1150,7 @@ export function OrchestratorSettingsScreen({
         </SettingsCard>
       </SettingsSection>
 
-      {/* 5. Guardrails */}
+      {/* 6. Guardrails */}
       <SettingsSection title="Code-Level Guardrails">
         <SettingsCard>
           <SettingsSwitch
@@ -745,11 +1205,13 @@ export function OrchestratorSettingsScreen({
               setDraft({ ...draft, guards: { ...draft.guards, secretExport } })
             }
           />
-          <SettingsInput
+          <ControlledField
             label="Protected branches (comma-separated)"
             hint="Exact branch names or prefix wildcards such as release/*."
-            initialValue={branchesText}
+            value={branchesText}
             onChangeText={setBranchesText}
+            error={fieldErrors.protectedBranches}
+            theme={theme}
           />
           <SettingsSelect
             label="Unknown branch policy (hard reset)"

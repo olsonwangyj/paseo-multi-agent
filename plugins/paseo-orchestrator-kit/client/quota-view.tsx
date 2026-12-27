@@ -1,7 +1,7 @@
-import { type PluginHostProps, useRpc } from "@getpaseo/plugin/client";
+import { type PluginHostProps, useRpc, useSettings } from "@getpaseo/plugin/client";
 import { Loading, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
   catalogListRpc,
@@ -10,7 +10,7 @@ import {
   kitStatusRpc,
   routingPreviewRpc,
 } from "../shared/rpc";
-import { BUILTIN_ROLES } from "../shared/settings";
+import { BUILTIN_ROLES, settingsDef } from "../shared/settings";
 import {
   ActionChip,
   formatHeadroom,
@@ -28,7 +28,18 @@ export function QuotaView({
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const settings = useSettings(settingsDef);
   const [selectedRole, setSelectedRole] = useState<string>("feature");
+
+  const availableRoleIds = useMemo(() => {
+    const ids = new Set<string>(BUILTIN_ROLES.map((r) => r.id));
+    if (settings.status === "ready") {
+      for (const r of settings.values.roles) {
+        ids.add(r.id);
+      }
+    }
+    return Array.from(ids);
+  }, [settings]);
 
   const listCatalog = useRpc(catalogListRpc);
   const refreshCatalog = useRpc(catalogRefreshRpc);
@@ -170,13 +181,13 @@ export function QuotaView({
           Routing preview by role
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          {BUILTIN_ROLES.map((r) => (
+          {availableRoleIds.map((roleId) => (
             <ActionChip
-              key={r.id}
-              label={r.id}
+              key={roleId}
+              label={roleId}
               theme={theme}
-              active={selectedRole === r.id}
-              onPress={() => setSelectedRole(r.id)}
+              active={selectedRole === roleId}
+              onPress={() => setSelectedRole(roleId)}
             />
           ))}
         </View>

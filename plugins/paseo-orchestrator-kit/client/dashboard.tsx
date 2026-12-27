@@ -238,6 +238,7 @@ export function OrchestratorDashboardScreen({
           theme={theme}
           initialRunId={params.runId}
           initialWorkspaceId={params.workspaceId}
+          initialDraftId={params.draftId}
         />
       ) : null}
 

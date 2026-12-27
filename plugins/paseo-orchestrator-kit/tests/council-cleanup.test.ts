@@ -380,8 +380,9 @@ test("Archive failure persists a retry record and restart reconciliation archive
     assert.equal(stateAfterFail.cleanupQueue.length, 2);
     assert.equal(stateAfterFail.cleanupQueue[0].attempts, 1);
 
-    // Simulate restart reconciliation with archive now succeeding
+    // Simulate restart reconciliation after retry backoff with archive now succeeding
     failArchive = false;
+    clock.advanceMinutes(5);
     const rec = await env.cleanup.reconcile(harness.paseo, new Set());
     assert.equal(rec.archived, 3); // 2 from failed run + 1 verified orphan
     assert.equal(rec.remaining, 0);

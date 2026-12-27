@@ -1,6 +1,25 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
-import { councilPreviewRpc, councilStartRpc } from "../shared/rpc";
-import { generateClientUuidV4 } from "./settings-controls";
+import {
+  councilDraftCreateRpc,
+  councilPreviewRpc,
+  councilStartRpc,
+} from "../shared/rpc";
+
+function generateSlashRequestId(): string {
+  const bytes = new Uint8Array(16);
+  const cryptoObj = globalThis.crypto;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
+    cryptoObj.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 
 export function registerSlashCommands(client: PluginClientContext): () => void {
   return client.addSlashCommand({
@@ -23,34 +42,63 @@ export function registerSlashCommands(client: PluginClientContext): () => void {
         const preview = await rpc(councilPreviewRpc, {
           workspaceId: workspace.id,
         });
-        if (!preview.enabled || !preview.ready || preview.requiresBillingApproval) {
+
+        // Direct start when council is enabled, ready, and billing is pre-approved
+        if (preview.enabled && preview.ready && !preview.requiresBillingApproval) {
+          const started = await rpc(councilStartRpc, {
+            requestId: generateSlashRequestId(),
+            workspaceId: workspace.id,
+            agentId: agent.id,
+            question,
+            billingApproved: true,
+          });
           openScreen({
             screenId: "dashboard",
-            params: { tab: "council", workspaceId: workspace.id },
+            params: {
+              tab: "council",
+              workspaceId: workspace.id,
+              runId: started.runId,
+            },
           });
           return;
         }
 
-        const started = await rpc(councilStartRpc, {
-          requestId: generateClientUuidV4(),
+        // Otherwise stage an in-memory draft on the server so question + triggering agentId are preserved
+        const { draftId } = await rpc(councilDraftCreateRpc, {
           workspaceId: workspace.id,
           agentId: agent.id,
           question,
-          billingApproved: false,
         });
         openScreen({
           screenId: "dashboard",
           params: {
             tab: "council",
             workspaceId: workspace.id,
-            runId: started.runId,
+            draftId,
           },
         });
       } catch {
-        openScreen({
-          screenId: "dashboard",
-          params: { tab: "council", workspaceId: workspace.id },
-        });
+        // Best-effort draft staging even if preview failed
+        try {
+          const { draftId } = await rpc(councilDraftCreateRpc, {
+            workspaceId: workspace.id,
+            agentId: agent.id,
+            question,
+          });
+          openScreen({
+            screenId: "dashboard",
+            params: {
+              tab: "council",
+              workspaceId: workspace.id,
+              draftId,
+            },
+          });
+        } catch {
+          openScreen({
+            screenId: "dashboard",
+            params: { tab: "council", workspaceId: workspace.id },
+          });
+        }
       }
     },
   });

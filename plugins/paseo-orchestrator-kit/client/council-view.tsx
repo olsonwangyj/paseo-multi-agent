@@ -12,6 +12,7 @@ import { Pressable, Text, View } from "react-native";
 import {
   councilAbortRpc,
   councilClearRpc,
+  councilDraftGetRpc,
   councilGetRpc,
   councilListRpc,
   councilPreviewRpc,
@@ -52,10 +53,12 @@ export function CouncilView({
   theme,
   initialRunId,
   initialWorkspaceId,
+  initialDraftId,
 }: {
   theme: PluginHostProps["theme"];
   initialRunId?: string;
   initialWorkspaceId?: string;
+  initialDraftId?: string;
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -65,6 +68,12 @@ export function CouncilView({
     initialWorkspaceId ?? workspaces[0]?.id ?? "",
   );
   const [question, setQuestion] = useState("");
+  const [triggerAgentId, setTriggerAgentId] = useState<string | undefined>(
+    undefined,
+  );
+  const [activeDraftId, setActiveDraftId] = useState<string | undefined>(
+    initialDraftId,
+  );
   const [billingApproved, setBillingApproved] = useState(false);
   const [requestId, setRequestId] = useState(() => generateClientUuidV4());
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
@@ -83,12 +92,33 @@ export function CouncilView({
     }
   }, [initialRunId]);
 
+  useEffect(() => {
+    if (initialDraftId) {
+      setActiveDraftId(initialDraftId);
+    }
+  }, [initialDraftId]);
+
   const previewCouncil = useRpc(councilPreviewRpc);
+  const getDraft = useRpc(councilDraftGetRpc);
   const startCouncil = useRpc(councilStartRpc);
   const abortCouncil = useRpc(councilAbortRpc);
   const listCouncils = useRpc(councilListRpc);
   const getCouncil = useRpc(councilGetRpc);
   const clearCouncils = useRpc(councilClearRpc);
+
+  const draftQuery = useQuery({
+    queryKey: ["paseo-orchestrator-kit", "council-draft", activeDraftId],
+    enabled: Boolean(activeDraftId),
+    queryFn: () => getDraft({ draftId: activeDraftId! }),
+  });
+
+  useEffect(() => {
+    const loaded = draftQuery.data?.draft;
+    if (!loaded) return;
+    setQuestion(loaded.question);
+    setWorkspaceId(loaded.workspaceId);
+    setTriggerAgentId(loaded.agentId);
+  }, [draftQuery.data?.draft?.draftId]);
 
   const sm = theme.fontSize?.sm ?? 12;
   const base = theme.fontSize?.base ?? 14;
@@ -116,12 +146,16 @@ export function CouncilView({
       startCouncil({
         requestId,
         workspaceId,
+        ...(triggerAgentId ? { agentId: triggerAgentId } : {}),
+        ...(activeDraftId ? { draftId: activeDraftId } : {}),
         question: question.trim(),
         billingApproved,
       }),
     onSuccess: (res) => {
       setSelectedRunId(res.runId);
       setQuestion("");
+      setTriggerAgentId(undefined);
+      setActiveDraftId(undefined);
       setRequestId(generateClientUuidV4());
       toast.show("Expert council started.", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
@@ -265,9 +299,21 @@ export function CouncilView({
           </Pressable>
         ) : null}
 
+        {triggerAgentId ? (
+          <Text style={{ color: theme.colors.accent, fontSize: sm }}>
+            Staged from /council on agent {triggerAgentId.slice(0, 12)}: result timeline card will be posted back to that agent.
+          </Text>
+        ) : null}
+
         <View style={{ flexDirection: "row", gap: 8 }}>
           <ActionChip
-            label={startMutation.isPending ? "Starting..." : "Start council"}
+            label={
+              startMutation.isPending
+                ? "Starting..."
+                : preview?.requiresBillingApproval
+                  ? "Approve & Start Council"
+                  : "Start council"
+            }
             theme={theme}
             active
             disabled={!canStart}
