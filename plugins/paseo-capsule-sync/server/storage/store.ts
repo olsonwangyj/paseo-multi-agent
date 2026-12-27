@@ -86,12 +86,13 @@ export function assertValidStorageKey(key: string): string {
   return parsed.data;
 }
 
+const MANIFEST_HOST_PREFIX_RE = /^manifests\/[a-z0-9][a-z0-9._-]{0,63}\/$/;
+
 export function assertValidListPrefix(prefix: string): string {
   if (
     prefix !== "" &&
     prefix !== "manifests/" &&
-    prefix !== "manifests/mac/" &&
-    prefix !== "manifests/rog/" &&
+    !MANIFEST_HOST_PREFIX_RE.test(prefix) &&
     !/^revisions\/[0-9a-f-]{36}\/$/.test(prefix) &&
     prefix !== "blobs/"
   ) {

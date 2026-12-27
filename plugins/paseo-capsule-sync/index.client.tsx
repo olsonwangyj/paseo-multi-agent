@@ -1,23 +1,18 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { capsuleResumeCardSchema } from "./shared/schemas";
-import { registerSlashCommands } from "./client/commands";
+import { registerCommandCenterItems, registerSlashCommands } from "./client/commands";
 import { CapsuleResumeCard } from "./client/resume-card";
 import { ResumeScreen } from "./client/resume-screen";
 import { CapsuleSettingsScreen } from "./client/settings-screen";
-import { CapsuleSidebarItem } from "./client/sidebar";
 
 export default function contribute(client: PluginClientContext) {
   const stopScreen = client.addScreen({
     id: "resume",
-    title: "Continue",
+    title: "Capsule Sync",
     Component: ResumeScreen,
   });
 
-  const stopSidebar = client.addSidebarHeaderItem({
-    id: "capsule-continue",
-    title: "Continue",
-    Component: CapsuleSidebarItem,
-  });
+  const stopCommandCenter = registerCommandCenterItems(client);
 
   const stopSettings = client.addSettingsScreen({
     id: "capsule-sync-settings",
@@ -39,7 +34,7 @@ export default function contribute(client: PluginClientContext) {
     stopTimeline();
     stopCommands();
     stopSettings();
-    stopSidebar();
+    stopCommandCenter();
     stopScreen();
   };
 }

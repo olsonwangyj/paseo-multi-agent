@@ -25,7 +25,13 @@ import {
   statusCapsuleRpc,
   validateCapsuleRpc,
 } from "../shared/rpc";
-import { hostSettingsSchema, settingsDef, type HostSettings } from "../shared/settings";
+import { hostIdSchema } from "../shared/schemas";
+import {
+  hostSettingsSchema,
+  settingsDef,
+  trustedSigningKeysSchema,
+  type HostSettings,
+} from "../shared/settings";
 
 export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(settingsDef);
@@ -48,6 +54,9 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   });
 
   const [draft, setDraft] = useState<HostSettings | null>(null);
+  const [hostIdError, setHostIdError] = useState<string | null>(null);
+  const [trustedKeysJson, setTrustedKeysJson] = useState("{}");
+  const [trustedKeysError, setTrustedKeysError] = useState<string | null>(null);
   const [repoMapJson, setRepoMapJson] = useState("{}");
   const [repoMapError, setRepoMapError] = useState<string | null>(null);
   const [validationResults, setValidationResults] = useState<
@@ -57,6 +66,9 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   useEffect(() => {
     if (settings.status === "ready") {
       setDraft(settings.values);
+      setHostIdError(null);
+      setTrustedKeysJson(JSON.stringify(settings.values.trustedSigningKeys, null, 2));
+      setTrustedKeysError(null);
       setRepoMapJson(JSON.stringify(settings.values.repoRootMap, null, 2));
       setRepoMapError(null);
     }
@@ -172,6 +184,32 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
 
   const handleSaveAll = async () => {
+    const parsedHostId = hostIdSchema.safeParse(draft.hostId);
+    if (!parsedHostId.success) {
+      setHostIdError(parsedHostId.error.issues[0]?.message ?? "Invalid host identity.");
+      return;
+    }
+    setHostIdError(null);
+
+    let parsedTrustedKeys = draft.trustedSigningKeys;
+    try {
+      const candidate = JSON.parse(trustedKeysJson) as unknown;
+      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+        setTrustedKeysError('Must be a JSON object mapping "<host-id>" to base64url Ed25519 public key.');
+        return;
+      }
+      const validatedKeys = trustedSigningKeysSchema.safeParse(candidate);
+      if (!validatedKeys.success) {
+        setTrustedKeysError(validatedKeys.error.issues[0]?.message ?? "Invalid trusted signing keys.");
+        return;
+      }
+      parsedTrustedKeys = validatedKeys.data;
+      setTrustedKeysError(null);
+    } catch {
+      setTrustedKeysError("Invalid JSON syntax.");
+      return;
+    }
+
     let parsedMap = draft.repoRootMap;
     try {
       const candidate = JSON.parse(repoMapJson) as unknown;
@@ -185,7 +223,13 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       setRepoMapError("Invalid JSON syntax.");
       return;
     }
-    await commitDraft({ ...draft, repoRootMap: parsedMap });
+
+    await commitDraft({
+      ...draft,
+      hostId: parsedHostId.data,
+      trustedSigningKeys: parsedTrustedKeys,
+      repoRootMap: parsedMap,
+    });
   };
 
   const secrets = secretsQuery.data;
@@ -204,15 +248,16 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             value={draft.enabled}
             onValueChange={(enabled) => setDraft({ ...draft, enabled })}
           />
-          <SettingsSelect
+          <SettingsInput
             label="Host identity"
-            hint="Unique identity for this machine's manifest namespace."
-            value={draft.hostId}
-            options={[
-              { label: "mac (macOS)", value: "mac" },
-              { label: "rog (Windows 11)", value: "rog" },
-            ]}
-            onValueChange={(hostId) => setDraft({ ...draft, hostId })}
+            hint="Unique lowercase identifier for this computer (for example, laptop or desktop)."
+            initialValue={draft.hostId}
+            placeholder="work-laptop"
+            error={hostIdError}
+            onChangeText={(hostId) => {
+              setHostIdError(null);
+              setDraft({ ...draft, hostId });
+            }}
           />
           <SettingsSelect
             label="Storage backend"
@@ -312,28 +357,15 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
             onChangeText={(agePublicKey) => setDraft({ ...draft, agePublicKey })}
           />
           <SettingsInput
-            label="Trusted mac signing public key"
-            hint="Base64url Ed25519 SPKI public key from macOS setup."
-            initialValue={draft.trustedSigningKeys.mac ?? ""}
-            placeholder="Base64url Ed25519 public key"
-            onChangeText={(val) =>
-              setDraft({
-                ...draft,
-                trustedSigningKeys: { ...draft.trustedSigningKeys, mac: val.trim() || null },
-              })
-            }
-          />
-          <SettingsInput
-            label="Trusted rog signing public key"
-            hint="Base64url Ed25519 SPKI public key from Windows setup."
-            initialValue={draft.trustedSigningKeys.rog ?? ""}
-            placeholder="Base64url Ed25519 public key"
-            onChangeText={(val) =>
-              setDraft({
-                ...draft,
-                trustedSigningKeys: { ...draft.trustedSigningKeys, rog: val.trim() || null },
-              })
-            }
+            label="Trusted host signing keys (JSON)"
+            hint='JSON map of "<host-id>": "<base64url-ed25519-public-key>" for every computer sharing this bucket.'
+            initialValue={trustedKeysJson}
+            placeholder='{ "work-laptop": "...", "home-desktop": "..." }'
+            error={trustedKeysError}
+            onChangeText={(value) => {
+              setTrustedKeysError(null);
+              setTrustedKeysJson(value);
+            }}
           />
         </SettingsCard>
       </SettingsSection>
@@ -402,7 +434,7 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
           {secrets?.signingPublicKey ? (
             <SettingsAction
               label={`Host signing public key (${secrets.signingKeyFingerprint})`}
-              hint="Copy this public key into trustedSigningKeys on both hosts."
+              hint="Copy this public key into Trusted host signing keys under this host ID on your other computers."
               actionLabel="Copy public key"
               onPress={() => {
                 void copyText(secrets.signingPublicKey!).then(() =>

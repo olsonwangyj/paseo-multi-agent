@@ -392,7 +392,7 @@ describe("Review Regressions: Findings #1 - #7", () => {
         backend: "local-dir",
         localDirPath: join(root, "store"),
         agePublicKey: TEST_AGE_RECIPIENT,
-        trustedSigningKeys: { mac: kpMac.publicKeyBase64Url, rog: null },
+        trustedSigningKeys: { mac: kpMac.publicKeyBase64Url },
       };
       const sessionId = randomUUID() as UUID;
 

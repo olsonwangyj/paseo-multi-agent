@@ -71,6 +71,11 @@ export interface EnqueuePayload {
   manifest: CapsuleManifest;
   conversationCiphertext: Uint8Array | null;
   bundleCiphertext: Uint8Array | null;
+  /**
+   * When true, replaces earlier unblocked `phase === "blobs"` entries for the same
+   * `(sourceHost, sessionId)` so offline/intermittent sessions keep only their latest snapshot.
+   */
+  coalescePending?: boolean;
 }
 
 export interface PersistentUploadQueueOptions {
@@ -312,6 +317,35 @@ export class PersistentUploadQueue {
     return ack ? { rev: ack.rev, generation: ack.generation } : null;
   }
 
+  /**
+   * Returns the latest non-coalescable parent head (an entry already past `blobs` phase,
+   * or the last acknowledged remote head) so coalescing unpublished `blobs` entries never
+   * creates a dangling `parentRev`.
+   */
+  getStableParentHead(
+    hostId: HostId,
+    sessionId: UUID,
+  ): { rev: Digest; generation: number } | null {
+    for (let i = this.journal.entries.length - 1; i >= 0; i -= 1) {
+      const e = this.journal.entries[i];
+      if (!e.blocked && e.phase !== "blobs" && e.sourceHost === hostId && e.sessionId === sessionId) {
+        return { rev: e.manifest.rev, generation: e.manifest.generation };
+      }
+    }
+    const ack = this.getAcknowledgedHead(hostId, sessionId);
+    return ack ? { rev: ack.rev, generation: ack.generation } : null;
+  }
+
+  getLatestQueuedManifest(hostId: HostId, sessionId: UUID): CapsuleManifest | null {
+    for (let i = this.journal.entries.length - 1; i >= 0; i -= 1) {
+      const e = this.journal.entries[i];
+      if (!e.blocked && e.sourceHost === hostId && e.sessionId === sessionId) {
+        return e.manifest;
+      }
+    }
+    return null;
+  }
+
   getStatus(): {
     depth: number;
     lastError: CapsuleErrorPayload | null;
@@ -386,7 +420,25 @@ export class PersistentUploadQueue {
         blocked: false,
       };
 
+      let coalescedAny = false;
+      if (payload.coalescePending) {
+        const beforeCount = this.journal.entries.length;
+        this.journal.entries = this.journal.entries.filter(
+          (e) =>
+            !(
+              !e.blocked &&
+              e.phase === "blobs" &&
+              e.sourceHost === manifest.sourceHost &&
+              e.sessionId === manifest.sessionId
+            ),
+        );
+        coalescedAny = this.journal.entries.length < beforeCount;
+      }
+
       this.journal.entries.push(entry);
+      if (coalescedAny) {
+        await this.pruneUnreferencedBlobsLocked();
+      }
       await this.persistLocked();
       return entry;
     });

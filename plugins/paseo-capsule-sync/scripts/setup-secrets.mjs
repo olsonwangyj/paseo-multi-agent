@@ -9,17 +9,31 @@
 import { spawn } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 const SECRET_NAMES = ["ageIdentity", "accessKeyId", "secretAccessKey", "manifestSigningKey"];
+const HOST_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const AGE_PRIVATE_KEY_RE = /AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58}/;
 const AGE_PRIVATE_KEY_EXACT_RE = /^AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]{58}$/;
 const AGE_PUBLIC_KEY_RE = /age1(?:pq1[02-9ac-hj-np-z]{1900,2100}|[02-9ac-hj-np-z]{58})/;
 const AGE_PUBLIC_KEY_EXACT_RE = /^(?:age1[02-9ac-hj-np-z]{58}|age1pq1[02-9ac-hj-np-z]{1900,2100})$/;
 const KEYCHAIN_SERVICE = "paseo-capsule-sync";
 const DPAPI_FILE = join(homedir(), ".paseo", "paseo-capsule-sync.secrets.dpapi");
+
+function sanitizeHostId(raw) {
+  const cleaned = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/[-._]+$/, "")
+    .slice(0, 64)
+    .replace(/[-._]+$/, "");
+  return cleaned && HOST_ID_PATTERN.test(cleaned) ? cleaned : "my-device";
+}
 
 const PROTECT_SCRIPT = [
   "Add-Type -AssemblyName System.Security;",
@@ -309,11 +323,20 @@ async function main() {
   const args = process.argv.slice(2);
   const statusOnly = args.includes("--status");
   const hostIdx = args.indexOf("--host");
-  const defaultHost = process.platform === "win32" ? "rog" : "mac";
-  const hostId =
-    hostIdx !== -1 && (args[hostIdx + 1] === "mac" || args[hostIdx + 1] === "rog")
-      ? args[hostIdx + 1]
-      : defaultHost;
+  let hostId;
+  if (hostIdx !== -1) {
+    const rawArg = args[hostIdx + 1];
+    const normalized = typeof rawArg === "string" ? rawArg.trim().toLowerCase() : "";
+    if (!normalized || !HOST_ID_PATTERN.test(normalized)) {
+      console.error(
+        `Invalid --host value "${rawArg ?? ""}". Host ID must be 1-64 lowercase letters, digits, '.', '_', or '-'.`,
+      );
+      process.exit(1);
+    }
+    hostId = normalized;
+  } else {
+    hostId = sanitizeHostId(hostname());
+  }
 
   const store = createStore(hostId);
 
@@ -322,7 +345,7 @@ async function main() {
     return;
   }
 
-  console.log(`Paseo Capsule Sync — Local Credential Setup (host: ${hostId}, store: ${store.kind})`);
+  console.log(`Paseo Capsule Sync - Local Credential Setup (host: ${hostId}, store: ${store.kind})`);
   console.log("Secrets are stored ONLY in your OS native secret store and are never printed.\n");
 
   const rl = createInterface({ input: process.stdin, output: process.stdout });
@@ -371,7 +394,7 @@ async function main() {
           const pubMatch = new RegExp(`public key:\\s*(${AGE_PUBLIC_KEY_RE.source})`).exec(text);
           const privMatch = AGE_PRIVATE_KEY_RE.exec(text);
           if (privMatch) {
-            const buf = Buffer.from(privMatch[1], "utf8");
+            const buf = Buffer.from(privMatch[0], "utf8");
             try {
               await writeAndVerify(store, "ageIdentity", buf);
             } finally {
@@ -379,7 +402,7 @@ async function main() {
             }
             console.log("Saved and verified newly generated age private identity in OS secret store.");
             if (pubMatch) {
-              console.log(`Public age recipient (paste into Paseo Settings on BOTH hosts):\n  ${pubMatch[1]}`);
+              console.log(`Public age recipient (paste into Paseo Settings on all hosts):\n  ${pubMatch[1]}`);
             }
           }
         }
@@ -432,7 +455,7 @@ async function main() {
         }
         const info = deriveSigningPublicInfo(pem);
         console.log(
-          `Generated and verified host signing key (fingerprint ${info.fp}).\nPaste this public signing key into trustedSigningKeys.${hostId} on BOTH hosts:\n  ${info.pubB64Url}`,
+          `Generated and verified host signing key (fingerprint ${info.fp}).\nPaste this public signing key into trustedSigningKeys ("${hostId}") on your other hosts:\n  ${info.pubB64Url}`,
         );
       }
     } else {

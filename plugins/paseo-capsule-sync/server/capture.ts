@@ -46,6 +46,9 @@ export interface CaptureAgentInput {
   paseo?: PaseoApi;
   timelineEntriesOverride?: readonly RawTimelineEntry[];
   cachedCapsule?: ConversationCapsule | null;
+  previousManifest?: CapsuleManifest | null;
+  force?: boolean;
+  coalescePending?: boolean;
   signal?: AbortSignal;
 }
 
@@ -53,6 +56,7 @@ export interface CaptureAgentOutcome {
   manifest: CapsuleManifest;
   capsule: ConversationCapsule;
   queued: boolean;
+  skippedUnchanged?: boolean;
   codeStatus: CodeStatus;
 }
 
@@ -87,8 +91,10 @@ export async function executeCapturePipeline(
 ): Promise<CaptureAgentOutcome> {
   const { settings, secretStore, ageCipher, breaker, queue } = deps;
   const capturedAt = new Date().toISOString() as Timestamp;
-  const sourceOS: "darwin" | "win32" = process.platform === "win32" ? "win32" : "darwin";
-  const sourceShell: "zsh" | "powershell" = sourceOS === "win32" ? "powershell" : "zsh";
+  const sourceOS: "darwin" | "win32" | "linux" =
+    process.platform === "win32" ? "win32" : process.platform === "linux" ? "linux" : "darwin";
+  const sourceShell: "zsh" | "powershell" | "bash" =
+    sourceOS === "win32" ? "powershell" : sourceOS === "linux" ? "bash" : "zsh";
 
   const recipientId = computeRecipientId(settings.agePublicKey);
 
@@ -240,6 +246,25 @@ export async function executeCapturePipeline(
     breaker.rememberDedupe(recipientId, "conversation", semanticDigest, convRef);
   }
 
+  // 3.5 Skip signing & enqueueing when content, code state, and turn state are unchanged.
+  if (
+    !input.force &&
+    input.previousManifest &&
+    input.previousManifest.conversation.sha256 === convRef.sha256 &&
+    (input.previousManifest.bundle?.sha256 ?? null) === (bundleRef?.sha256 ?? null) &&
+    input.previousManifest.codeStatus === codeStatus &&
+    input.previousManifest.state === input.state &&
+    input.previousManifest.recipientId === recipientId
+  ) {
+    return {
+      manifest: input.previousManifest,
+      capsule,
+      queued: false,
+      skippedUnchanged: true,
+      codeStatus,
+    };
+  }
+
   // 4. Sign manifest with host Ed25519 signing key from OS secret store.
   const signingKeyBuf = await secretStore.read("manifestSigningKey");
   let signingKeyPem: string;
@@ -272,12 +297,14 @@ export async function executeCapturePipeline(
     manifest,
     conversationCiphertext: convCiphertext,
     bundleCiphertext,
+    coalescePending: input.coalescePending,
   });
 
   return {
     manifest,
     capsule,
     queued: true,
+    skippedUnchanged: false,
     codeStatus,
   };
 }

@@ -76,8 +76,8 @@ export function toPortableCwd(cwd: string, repoTopLevel: string | null): Portabl
 export interface ExtractConversationInput {
   sessionId: UUID;
   sourceHost: HostId;
-  sourceOS: "darwin" | "win32";
-  sourceShell: "zsh" | "powershell";
+  sourceOS: "darwin" | "win32" | "linux";
+  sourceShell: "zsh" | "powershell" | "bash" | "sh";
   capturedAt: Timestamp;
   cwd: string;
   repoTopLevel: string | null;
@@ -246,12 +246,21 @@ function escapeHistoryDelimiters(text: string): string {
 export interface FormatResumeContextInput {
   capsule: ConversationCapsule;
   currentHost: HostId;
-  currentOS: "darwin" | "win32";
-  currentShell: "zsh" | "powershell";
+  currentOS: "darwin" | "win32" | "linux";
+  currentShell: "zsh" | "powershell" | "bash" | "sh";
   restoredWorkspacePath: string;
   diffStat?: string;
   mode: "full" | "conversation-only" | "fork";
   maxContextBytes?: number;
+}
+
+function formatEnvLabel(
+  os: "darwin" | "win32" | "linux",
+  shell: "zsh" | "powershell" | "bash" | "sh",
+): string {
+  if (os === "darwin") return `macOS / ${shell}`;
+  if (os === "win32") return `Windows 11 / ${shell === "powershell" ? "PowerShell" : shell}`;
+  return `Linux / ${shell}`;
 }
 
 /**
@@ -263,8 +272,8 @@ export function formatResumeContext(input: FormatResumeContextInput): string {
   const budget = Math.min(input.maxContextBytes ?? MAX_CONTEXT_BYTES, MAX_CONTEXT_BYTES);
   const { capsule } = input;
 
-  const sourceEnvLabel = capsule.sourceOS === "darwin" ? "macOS / zsh" : "Windows 11 / PowerShell";
-  const currentEnvLabel = input.currentOS === "darwin" ? "macOS / zsh" : "Windows 11 / PowerShell";
+  const sourceEnvLabel = formatEnvLabel(capsule.sourceOS, capsule.sourceShell);
+  const currentEnvLabel = formatEnvLabel(input.currentOS, input.currentShell);
   const interrupted =
     capsule.lastTurn?.state === "interrupted" || capsule.lastTurn?.state === "active";
 

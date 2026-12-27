@@ -102,6 +102,7 @@ export class AutoResumeStateStore {
   private readonly maxEntries: number;
   private state: AutoResumeState = { processed: {} };
   private loaded = false;
+  private loadedPath: string | null = null;
   private writeLock: Promise<void> = Promise.resolve();
 
   constructor(options: { statePath: string; maxEntries?: number }) {
@@ -115,11 +116,13 @@ export class AutoResumeStateStore {
 
   setStatePath(nextPath: string): void {
     if (nextPath === this.statePath) return;
+    this.statePath = nextPath;
+    this.loaded = false;
     void this.withWriteLock(async () => {
-      if (nextPath === this.statePath) return;
-      this.statePath = nextPath;
+      if (this.loadedPath === this.statePath) return;
       this.state = { processed: {} };
       this.loaded = false;
+      this.loadedPath = null;
     }).catch(() => {});
   }
 
@@ -138,11 +141,12 @@ export class AutoResumeStateStore {
   }
 
   async load(): Promise<void> {
-    if (this.loaded) return;
+    if (this.loaded && this.loadedPath === this.statePath) return;
     await this.withWriteLock(async () => {
-      if (this.loaded) return;
+      const targetPath = this.statePath;
+      if (this.loaded && this.loadedPath === targetPath) return;
       try {
-        const raw = await readFile(this.statePath, "utf8");
+        const raw = await readFile(targetPath, "utf8");
         const parsed = autoResumeStateSchema.safeParse(JSON.parse(raw));
         if (parsed.success) {
           this.state = parsed.data;
@@ -153,6 +157,7 @@ export class AutoResumeStateStore {
         this.state = { processed: {} };
       }
       this.loaded = true;
+      this.loadedPath = targetPath;
     });
   }
 
@@ -411,13 +416,38 @@ export class AutoResumeCoordinator {
       if (this.deps.signal.aborted) break;
 
       if (item.relation === "diverged") {
-        const peerHost =
-          item.sourceHost !== localHost ? item.sourceHost : item.peerSourceHost;
-        const peerRev = item.sourceHost !== localHost ? item.rev : item.peerRev;
-        if (!peerHost || !peerRev || peerHost === localHost) continue;
+        const allHeads = Object.values(item.headsByHost ?? {});
+        const divergedPeerHeads = allHeads
+          .filter((h) => h.hostId !== localHost && h.relation === "diverged")
+          .sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
+        const fallbackPeer =
+          item.sourceHost !== localHost
+            ? { hostId: item.sourceHost, rev: item.rev }
+            : item.peerSourceHost && item.peerRev
+              ? { hostId: item.peerSourceHost, rev: item.peerRev }
+              : null;
+        const chosenPeer = divergedPeerHeads[0] ?? fallbackPeer;
+        if (!chosenPeer || chosenPeer.hostId === localHost) continue;
+
+        const peerHost = chosenPeer.hostId;
+        const peerRev = chosenPeer.rev;
 
         const existing = this.stateStore.get(item.sessionId);
         if (existing && existing.rev === peerRev) continue;
+
+        const involvedHosts = [
+          ...new Set(
+            allHeads
+              .filter((h) => h.relation === "diverged")
+              .map((h) => h.hostId),
+          ),
+        ].sort();
+        const hostsSummary =
+          involvedHosts.length === 2
+            ? `Both ${involvedHosts[0]} and ${involvedHosts[1]}`
+            : involvedHosts.length > 2
+              ? `Multiple hosts (${involvedHosts.join(", ")})`
+              : `Both ${localHost} and ${peerHost}`;
 
         const title = await this.tryResolveTitle(store, settings, item.sessionId, peerRev, peerHost);
         const processedAt = new Date(this.now()).toISOString() as Timestamp;
@@ -429,7 +459,7 @@ export class AutoResumeCoordinator {
 
         const notificationStatus = await this.sendNotification(settings, {
           title: `Capsule diverged: ${title}`,
-          body: "Both mac and rog updated this session. Pick which branch to continue.",
+          body: `${hostsSummary} updated this session. Pick which branch to continue.`,
           key: `capsule-diverged:${item.sessionId}:${peerRev}`,
           open: { type: "screen", screenId: "resume", params: { host: peerHost } },
         });
@@ -471,7 +501,7 @@ export class AutoResumeCoordinator {
 
         const notificationStatus = await this.sendNotification(settings, {
           title: `New capsule from ${peerHost}: ${title}`,
-          body: `Session updated on ${peerHost}. Open Continue to restore it on ${localHost}.`,
+          body: `Session updated on ${peerHost}. Open Capsule Sync to restore it on ${localHost}.`,
           key: `capsule-available:${item.sessionId}:${peerRev}`,
           open: { type: "screen", screenId: "resume", params: { host: peerHost } },
         });
@@ -536,7 +566,7 @@ export class AutoResumeCoordinator {
 
           const notificationStatus = await this.sendNotification(settings, {
             title: `Repo not mapped: ${title}`,
-            body: `Capsule from ${peerHost} includes code, but no matching local repository was found. Map the repo in settings or resume manually in Continue.`,
+            body: `Capsule from ${peerHost} includes code, but no matching local repository was found. Map the repo in settings or resume manually in Capsule Sync.`,
             key: `capsule-unmapped:${item.sessionId}:${peerRev}`,
             open: { type: "screen", screenId: "resume", params: { host: peerHost } },
           });
@@ -561,7 +591,7 @@ export class AutoResumeCoordinator {
 
           const notificationStatus = await this.sendNotification(settings, {
             title: `Fetch needed to resume: ${title}`,
-            body: `Capsule from ${peerHost} requires base commit ${capsule.code.baseSha?.slice(0, 8) ?? "unknown"} not yet fetched locally. Run git fetch or resume in Continue.`,
+            body: `Capsule from ${peerHost} requires base commit ${capsule.code.baseSha?.slice(0, 8) ?? "unknown"} not yet fetched locally. Run git fetch or resume in Capsule Sync.`,
             key: `capsule-blocked:${item.sessionId}:${peerRev}`,
             open: { type: "screen", screenId: "resume", params: { host: peerHost } },
           });
@@ -610,7 +640,7 @@ export class AutoResumeCoordinator {
 
           const notificationStatus = await this.sendNotification(settings, {
             title: `Repo not mapped: ${title}`,
-            body: `Capsule from ${peerHost} includes code, but no matching local repository was found. Map the repo in settings or resume manually in Continue.`,
+            body: `Capsule from ${peerHost} includes code, but no matching local repository was found. Map the repo in settings or resume manually in Capsule Sync.`,
             key: `capsule-unmapped:${item.sessionId}:${peerRev}`,
             open: { type: "screen", screenId: "resume", params: { host: peerHost } },
           });

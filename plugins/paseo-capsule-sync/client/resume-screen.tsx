@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { copyText, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   captureNowRpc,
@@ -19,7 +19,7 @@ import {
   type CapsuleSummaryItem,
   type ResumeMode,
 } from "../shared/rpc";
-import type { HostId } from "../shared/schemas";
+import { hostIdSchema, type HostId } from "../shared/schemas";
 import {
   badgeColor,
   badgeLabel,
@@ -70,9 +70,16 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
   const toast = useToast();
   const queryClient = useQueryClient();
 
-  const initialFilter: "all" | HostId =
-    params.host === "mac" || params.host === "rog" ? params.host : "all";
+  const parsedInitialHost = hostIdSchema.safeParse(params.host);
+  const initialFilter: "all" | HostId = parsedInitialHost.success ? parsedInitialHost.data : "all";
   const [hostFilter, setHostFilter] = useState<"all" | HostId>(initialFilter);
+
+  useEffect(() => {
+    const parsed = hostIdSchema.safeParse(params.host);
+    if (parsed.success) {
+      setHostFilter(parsed.data);
+    }
+  }, [params.host]);
   const [selected, setSelected] = useState<{
     sessionId: string;
     rev: string;
@@ -218,6 +225,20 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
     );
   };
 
+  const hostFilterOptions = useMemo(() => {
+    const hosts = new Set<HostId>(listQuery.data?.knownHosts ?? []);
+    for (const item of listQuery.data?.items ?? []) {
+      hosts.add(item.sourceHost);
+      for (const headHost of Object.keys(item.headsByHost)) {
+        hosts.add(headHost);
+      }
+    }
+    if (hostFilter !== "all") {
+      hosts.add(hostFilter);
+    }
+    return ["all", ...Array.from(hosts).sort()] as const;
+  }, [listQuery.data?.knownHosts, listQuery.data?.items, hostFilter]);
+
   const inspected = inspectQuery.data;
   const requiresAck =
     Boolean(inspected && inspected.warnings.length > 0) ||
@@ -314,8 +335,8 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
       ) : null}
 
       {/* Host filter pills */}
-      <View style={{ flexDirection: "row", gap: 8 }}>
-        {(["all", "mac", "rog"] as const).map((option) => {
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {hostFilterOptions.map((option) => {
           const active = hostFilter === option;
           return (
             <Pressable
@@ -460,47 +481,31 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
                   </Text>
                 </Pressable>
 
-                {item.relation === "diverged" && item.peerRev && item.peerSourceHost ? (
+                {item.relation === "diverged" ? (
                   <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() =>
-                        selectCapsule(item, { rev: item.rev, sourceHost: item.sourceHost })
-                      }
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 4,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface2,
-                      }}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: styles.sm }}>
-                        Inspect {item.sourceHost} ({item.rev.slice(0, 8)})
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() =>
-                        selectCapsule(item, {
-                          rev: item.peerRev!,
-                          sourceHost: item.peerSourceHost!,
-                        })
-                      }
-                      style={{
-                        paddingHorizontal: 8,
-                        paddingVertical: 4,
-                        borderRadius: 4,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface2,
-                      }}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: styles.sm }}>
-                        Inspect {item.peerSourceHost} ({item.peerRev.slice(0, 8)})
-                      </Text>
-                    </Pressable>
+                    {Object.values(item.headsByHost)
+                      .sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt))
+                      .map((head) => (
+                        <Pressable
+                          key={`${head.hostId}-${head.rev}`}
+                          accessibilityRole="button"
+                          onPress={() =>
+                            selectCapsule(item, { rev: head.rev, sourceHost: head.hostId })
+                          }
+                          style={{
+                            paddingHorizontal: 8,
+                            paddingVertical: 4,
+                            borderRadius: 4,
+                            borderWidth: 1,
+                            borderColor: theme.colors.border,
+                            backgroundColor: theme.colors.surface2,
+                          }}
+                        >
+                          <Text style={{ color: theme.colors.foreground, fontSize: styles.sm }}>
+                            Inspect {head.hostId} ({head.rev.slice(0, 8)})
+                          </Text>
+                        </Pressable>
+                      ))}
                   </View>
                 ) : null}
               </View>
@@ -704,7 +709,7 @@ export function ResumeScreen({ theme, layout, params, navigation }: PluginScreen
                   }}
                 >
                   <Text style={{ color: theme.colors.foreground, fontSize: styles.sm, fontWeight: "600" }}>
-                    Provider does not support system-prompt injection — copy resume context:
+                    Provider does not support system-prompt injection; copy resume context:
                   </Text>
                   <Pressable
                     accessibilityRole="button"

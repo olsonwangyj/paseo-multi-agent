@@ -372,8 +372,10 @@ export async function executeResumeTransaction(params: {
       agentCwd = params.fallbackWorkspaceCwd || params.settings.restoreRoot.trim() || homedir();
     }
 
-    const currentOS: "darwin" | "win32" = process.platform === "win32" ? "win32" : "darwin";
-    const currentShell: "zsh" | "powershell" = currentOS === "win32" ? "powershell" : "zsh";
+    const currentOS: "darwin" | "win32" | "linux" =
+      process.platform === "win32" ? "win32" : process.platform === "linux" ? "linux" : "darwin";
+    const currentShell: "zsh" | "powershell" | "bash" =
+      currentOS === "win32" ? "powershell" : currentOS === "linux" ? "bash" : "zsh";
 
     const context = formatResumeContext({
       capsule,

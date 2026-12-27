@@ -45,11 +45,35 @@ export function validateEndpointUrl(endpoint: string, allowLoopbackHttp = false)
   return "Endpoint must use HTTPS.";
 }
 
-const optionalSigningKeySchema = z
+const signingKeySchema = z
   .string()
-  .refine((value) => value === "" || isEd25519PublicKey(value), "Invalid Ed25519 public signing key")
-  .nullable()
-  .transform((value) => (value === "" ? null : value));
+  .trim()
+  .refine(isEd25519PublicKey, "Invalid Ed25519 public signing key");
+
+function normalizeTrustedSigningKeysInput(raw: unknown): unknown {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return raw;
+  }
+  const normalized: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed === "") continue;
+      normalized[key.trim().toLowerCase()] = trimmed;
+    } else {
+      normalized[key.trim().toLowerCase()] = value;
+    }
+  }
+  return normalized;
+}
+
+export const trustedSigningKeysSchema = z.preprocess(
+  normalizeTrustedSigningKeysInput,
+  z.record(hostIdSchema, signingKeySchema).default({}),
+);
+export type TrustedSigningKeysMap = z.infer<typeof trustedSigningKeysSchema>;
 
 export const storageBackendSchema = z.enum(["r2", "local-dir"]);
 export type StorageBackend = z.infer<typeof storageBackendSchema>;
@@ -57,11 +81,11 @@ export type StorageBackend = z.infer<typeof storageBackendSchema>;
 /**
  * Non-secret host settings persisted by Paseo (`scope: "host"`).
  * R2 Access Key ID, Secret Access Key, age private identity, and Ed25519 private signing key
- * are NEVER stored here — they live exclusively in Windows DPAPI or macOS Keychain.
+ * are NEVER stored here; they live exclusively in Windows DPAPI or macOS Keychain.
  */
 export const hostSettingsSchema = z.strictObject({
   enabled: z.boolean().default(false),
-  hostId: hostIdSchema.default("mac"),
+  hostId: hostIdSchema.default("my-device"),
   backend: storageBackendSchema.default("r2"),
   r2Endpoint: z.string().max(512).default(""),
   r2Bucket: z.string().max(128).default(""),
@@ -73,12 +97,7 @@ export const hostSettingsSchema = z.strictObject({
     .max(4096)
     .refine((value) => value === "" || isAgePublicKey(value), "Invalid age public key (expected age1... or age1pq1...)")
     .default(""),
-  trustedSigningKeys: z
-    .strictObject({
-      mac: optionalSigningKeySchema.default(null),
-      rog: optionalSigningKeySchema.default(null),
-    })
-    .default({ mac: null, rog: null }),
+  trustedSigningKeys: trustedSigningKeysSchema,
   repoRootMap: z
     .record(digestSchema, z.string().min(1).max(1024))
     .default({}),
@@ -101,11 +120,28 @@ export type HostSettings = z.infer<typeof hostSettingsSchema>;
 
 export const DEFAULT_HOST_SETTINGS: HostSettings = hostSettingsSchema.parse({});
 
+export function migrateHostSettings(values: unknown, fromVersion: number): unknown {
+  if (typeof values !== "object" || values === null || Array.isArray(values)) {
+    return values;
+  }
+  const record = { ...(values as Record<string, unknown>) };
+  if (fromVersion < 2) {
+    if (typeof record.hostId === "string") {
+      record.hostId = record.hostId.trim().toLowerCase();
+    }
+    if ("trustedSigningKeys" in record) {
+      record.trustedSigningKeys = normalizeTrustedSigningKeysInput(record.trustedSigningKeys) ?? {};
+    }
+  }
+  return record;
+}
+
 export const settingsDef = defineSettings({
   id: "capsule-sync",
   scope: "host",
-  version: 1,
+  version: 2,
   schema: hostSettingsSchema,
+  migrate: migrateHostSettings,
 });
 
 export function validateActiveHostSettings(

@@ -7,8 +7,9 @@ import type {
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
 import { CapsuleSyncError, type CapsuleErrorPayload, toErrorPayload } from "../shared/errors";
-import type { CapsuleSummaryItem, ResumeMode } from "../shared/rpc";
+import type { CapsuleHostHead, CapsuleSummaryItem, ResumeMode } from "../shared/rpc";
 import {
+  parseManifestStorageKey,
   uuidSchema,
   type CapsuleManifest,
   type CapsuleState,
@@ -68,6 +69,8 @@ interface TrackedAgentState {
   parentRev: Digest | null;
   generation: number;
   cachedCapsule: ConversationCapsule | null;
+  lastManifest: CapsuleManifest | null;
+  unchangedActiveTicks: number;
   paseo?: PaseoApi;
 }
 
@@ -122,8 +125,10 @@ export class CapsuleSyncRuntime {
       activeIntervalMs: this.settings.activeIntervalSec * 1000,
       debounceMs: this.settings.debounceSec * 1000,
       enableFsWatch: options.enableFsWatch ?? true,
-      onTrigger: async (agentId) => {
-        await this.captureTrackedAgent(agentId, "active", false);
+      onTrigger: async (agentId, reason) => {
+        await this.captureTrackedAgent(agentId, "active", false, {
+          triggerReason: reason,
+        });
       },
     });
     this.autoResume = new AutoResumeCoordinator({
@@ -308,7 +313,8 @@ export class CapsuleSyncRuntime {
           ? agent.metadata["capsuleSync.parentGeneration"]
           : 0;
 
-      const localHead = this.queue.getLatestLocalHead(this.settings.hostId, sessionId);
+      const localHead = this.queue.getStableParentHead(this.settings.hostId, sessionId);
+      const queuedManifest = this.queue.getLatestQueuedManifest(this.settings.hostId, sessionId);
       tracked = {
         sessionId,
         agentId: agent.id,
@@ -318,6 +324,8 @@ export class CapsuleSyncRuntime {
         parentRev: localHead?.rev ?? metaParentRev,
         generation: localHead ? localHead.generation : metaParentGen,
         cachedCapsule: null,
+        lastManifest: queuedManifest,
+        unchangedActiveTicks: 0,
         paseo,
       };
       this.agents.set(agent.id, tracked);
@@ -333,10 +341,13 @@ export class CapsuleSyncRuntime {
     if (this.abortController.signal.aborted || agent.background || !this.settings.enabled) return;
     const tracked = this.getOrTrackAgent(agent, paseo);
     tracked.activeTurnId = turnId ?? `turn-${Date.now()}`;
+    tracked.unchangedActiveTicks = 0;
     this.scheduler.startActiveTurn(agent.id, agent.cwd);
-    void this.captureTrackedAgent(agent.id, "active", false).catch((err) => {
-      this.lastRuntimeError = toErrorPayload(err);
-    });
+    void this.captureTrackedAgent(agent.id, "active", false, { triggerReason: "turn-before" }).catch(
+      (err) => {
+        this.lastRuntimeError = toErrorPayload(err);
+      },
+    );
   }
 
   onTurnAfter(
@@ -384,6 +395,7 @@ export class CapsuleSyncRuntime {
     agentId: string,
     state: CapsuleState,
     interrupted: boolean,
+    options?: { force?: boolean; triggerReason?: "active-interval" | "file-change" | "turn-before" | "manual" },
   ): Promise<{
     sessionId: UUID;
     rev: Digest;
@@ -403,9 +415,12 @@ export class CapsuleSyncRuntime {
     try {
       return await this.scheduler.withWorktreeLock(tracked.cwd, async () => {
         await this.queue.load();
-        const localHead = this.queue.getLatestLocalHead(this.settings.hostId, tracked.sessionId);
-        const parentRev = localHead?.rev ?? tracked.parentRev;
-        const generation = (localHead?.generation ?? tracked.generation) + 1;
+        const stableHead = this.queue.getStableParentHead(this.settings.hostId, tracked.sessionId);
+        const parentRev = stableHead?.rev ?? tracked.parentRev;
+        const generation = (stableHead?.generation ?? tracked.generation) + 1;
+        const previousManifest =
+          tracked.lastManifest ??
+          this.queue.getLatestQueuedManifest(this.settings.hostId, tracked.sessionId);
 
         const outcome = await executeCapturePipeline(
           {
@@ -427,14 +442,40 @@ export class CapsuleSyncRuntime {
             generation,
             paseo: tracked.paseo,
             cachedCapsule: tracked.cachedCapsule,
+            previousManifest,
+            force: Boolean(options?.force),
+            coalescePending: true,
             signal: this.abortController.signal,
           },
         );
 
-        tracked.parentRev = outcome.manifest.rev;
-        tracked.generation = outcome.manifest.generation;
         tracked.cachedCapsule = outcome.capsule;
         this.lastRuntimeError = null;
+
+        if (outcome.skippedUnchanged) {
+          if (options?.triggerReason === "active-interval") {
+            tracked.unchangedActiveTicks += 1;
+            if (tracked.unchangedActiveTicks >= 8) {
+              // Stop stale active-turn timer when an agent has had no content change for ~2 minutes.
+              this.scheduler.stopActiveTurn(agentId);
+            }
+          }
+          return {
+            sessionId: tracked.sessionId,
+            rev: outcome.manifest.rev,
+            codeStatus: outcome.codeStatus,
+            queued: false,
+          };
+        }
+
+        tracked.unchangedActiveTicks = 0;
+        tracked.lastManifest = outcome.manifest;
+        // Keep tracked.parentRev aligned with stableHead if coalescing replaced an unpublished entry,
+        // or updated after queue drain acknowledges the manifest.
+        if (stableHead) {
+          tracked.parentRev = stableHead.rev;
+          tracked.generation = stableHead.generation;
+        }
 
         void this.tryDrainQueue().catch((err) => {
           this.lastRuntimeError = toErrorPayload(err);
@@ -497,6 +538,7 @@ export class CapsuleSyncRuntime {
       agentId,
       tracked.activeTurnId ? "active" : "completed",
       false,
+      { force: true, triggerReason: "manual" },
     );
     if (!res) {
       return {
@@ -559,24 +601,28 @@ export class CapsuleSyncRuntime {
       allowLoopbackHttp: this.allowLoopbackHttp,
     });
     if (configIssues.length > 0) {
-      return { hostId: this.settings.hostId, items: [], warnings: configIssues };
+      return { hostId: this.settings.hostId, knownHosts: [], items: [], warnings: configIssues };
     }
 
     const store = this.createStore();
     const keys = await store.listManifests(undefined, this.abortController.signal);
-    const bySession = new Map<UUID, { mac: CapsuleManifest | null; rog: CapsuleManifest | null }>();
+    const bySession = new Map<UUID, Map<HostId, CapsuleManifest>>();
+    const discoveredHosts = new Set<HostId>();
 
     for (const key of keys) {
-      const m = /^manifests\/(mac|rog)\/([0-9a-f-]{36})\.json$/.exec(key);
-      if (!m) continue;
-      const host = m[1] as HostId;
-      const sessionId = m[2] as UUID;
+      const parsedKey = parseManifestStorageKey(key);
+      if (!parsedKey) continue;
+      const { hostId: host, sessionId } = parsedKey;
       try {
         const fetched = await store.getManifest(host, sessionId, this.abortController.signal);
         if (!fetched) continue;
-        const pair = bySession.get(sessionId) ?? { mac: null, rog: null };
-        pair[host] = fetched.manifest;
-        bySession.set(sessionId, pair);
+        discoveredHosts.add(host);
+        let hostsMap = bySession.get(sessionId);
+        if (!hostsMap) {
+          hostsMap = new Map<HostId, CapsuleManifest>();
+          bySession.set(sessionId, hostsMap);
+        }
+        hostsMap.set(host, fetched.manifest);
       } catch {
         warnings.push(`Skipped unreadable manifest for ${host}/${sessionId.slice(0, 8)}.`);
       }
@@ -585,25 +631,26 @@ export class CapsuleSyncRuntime {
     const pendingSessions = new Set<UUID>();
     for (const entry of this.queue.getEntries()) {
       pendingSessions.add(entry.sessionId);
-      const pair = bySession.get(entry.sessionId) ?? { mac: null, rog: null };
-      pair[entry.sourceHost] = entry.manifest;
-      bySession.set(entry.sessionId, pair);
+      discoveredHosts.add(entry.sourceHost);
+      let hostsMap = bySession.get(entry.sessionId);
+      if (!hostsMap) {
+        hostsMap = new Map<HostId, CapsuleManifest>();
+        bySession.set(entry.sessionId, hostsMap);
+      }
+      hostsMap.set(entry.sourceHost, entry.manifest);
     }
 
     const localHost = this.settings.hostId;
-    const peerHost: HostId = localHost === "mac" ? "rog" : "mac";
     const items: CapsuleSummaryItem[] = [];
 
-    for (const [sessionId, pair] of bySession) {
-      const localManifest = pair[localHost];
-      const peerManifest = pair[peerHost];
+    for (const [sessionId, hostsMap] of bySession) {
       const pendingLocal = pendingSessions.has(sessionId);
 
-      const classification = await this.ancestry.classify(
+      const classification = await this.ancestry.classifySession(
         store,
         this.settings.trustedSigningKeys,
-        localManifest,
-        peerManifest,
+        localHost,
+        hostsMap,
         { pendingLocal, signal: this.abortController.signal },
       );
 
@@ -612,26 +659,42 @@ export class CapsuleSyncRuntime {
         classification.relation !== "untrusted" &&
         classification.relation !== "rollback_blocked"
       ) {
-        if (localManifest && !pendingLocal) {
-          this.ancestry.recordAcceptedHead(localManifest);
-        }
-        if (peerManifest) {
-          this.ancestry.recordAcceptedHead(peerManifest);
+        for (const [hostId, manifest] of hostsMap) {
+          if (hostId === localHost && pendingLocal) continue;
+          this.ancestry.recordAcceptedHead(manifest);
         }
       }
 
-      const primary =
-        classification.relation === "peer_ahead" || !localManifest
-          ? peerManifest ?? localManifest
-          : localManifest;
+      const primary = classification.primary;
       if (!primary) continue;
 
-      if (input.hostFilter && primary.sourceHost !== input.hostFilter) {
-        const alt = primary.sourceHost === localHost ? peerManifest : localManifest;
-        if (!alt || alt.sourceHost !== input.hostFilter) continue;
+      if (input.hostFilter && !hostsMap.has(input.hostFilter)) {
+        continue;
       }
 
-      const secondary = primary.sourceHost === localHost ? peerManifest : localManifest;
+      const headsByHost: Record<HostId, CapsuleHostHead> = {};
+      for (const [hostId, manifest] of hostsMap) {
+        const hostClass = classification.hostResults.get(hostId);
+        headsByHost[hostId] = {
+          hostId,
+          rev: manifest.rev,
+          parentRev: manifest.parentRev,
+          generation: manifest.generation,
+          capturedAt: manifest.capturedAt,
+          state: manifest.state,
+          codeStatus: manifest.codeStatus,
+          hasBundle: manifest.bundle !== null,
+          relation: hostClass?.relation ?? classification.relation,
+          pendingLocal: hostId === localHost && pendingLocal,
+        };
+      }
+
+      const secondary =
+        primary.sourceHost === localHost
+          ? classification.topPeer
+          : hostsMap.get(localHost) ??
+            [...hostsMap.values()].find((m) => m.sourceHost !== primary.sourceHost) ??
+            null;
 
       items.push({
         sessionId,
@@ -648,6 +711,7 @@ export class CapsuleSyncRuntime {
         peerRev: secondary?.rev ?? null,
         peerCapturedAt: secondary?.capturedAt ?? null,
         peerSourceHost: secondary?.sourceHost ?? null,
+        headsByHost,
         pendingLocal,
       });
     }
@@ -658,6 +722,7 @@ export class CapsuleSyncRuntime {
     const limit = input.limit ?? 50;
     return {
       hostId: this.settings.hostId,
+      knownHosts: [...discoveredHosts].sort(),
       items: items.slice(0, limit),
       warnings,
     };

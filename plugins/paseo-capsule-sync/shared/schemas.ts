@@ -8,8 +8,32 @@ export const MAX_CONVERSATION_BYTES = 131_072;
 export const MAX_CONTEXT_BYTES = 16_384;
 export const MAX_TIMELINE_CARD_BYTES = 4_096;
 
-export const hostIdSchema = z.enum(["mac", "rog"]);
+export const HOST_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const hostIdSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(
+    HOST_ID_PATTERN,
+    "Host ID must be 1-64 lowercase letters, digits, '.', '_', or '-'",
+  );
 export type HostId = z.infer<typeof hostIdSchema>;
+
+export function sanitizeHostId(raw: string): HostId {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/[-._]+$/, "")
+    .slice(0, 64)
+    .replace(/[-._]+$/, "");
+  if (cleaned && HOST_ID_PATTERN.test(cleaned)) {
+    return cleaned;
+  }
+  return "my-device";
+}
 
 export const uuidSchema = z
   .string()
@@ -276,8 +300,8 @@ export const conversationCapsuleSchema = z
     version: z.literal(1),
     sessionId: uuidSchema,
     sourceHost: hostIdSchema,
-    sourceOS: z.enum(["darwin", "win32"]),
-    sourceShell: z.enum(["zsh", "powershell"]),
+    sourceOS: z.enum(["darwin", "win32", "linux"]),
+    sourceShell: z.enum(["zsh", "powershell", "bash", "sh"]),
     capturedAt: timestampSchema,
     cwd: portablePathSchema,
     title: z.string().max(160),
@@ -329,10 +353,19 @@ export type CapsuleResumeCardData = z.infer<typeof capsuleResumeCardSchema>;
 export const storageKeySchema = z
   .string()
   .regex(
-    /^(?:blobs\/[0-9a-f]{64}\.(?:conversation|bundle)\.age|revisions\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{64}\.json|manifests\/(?:mac|rog)\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json)$/,
+    /^(?:blobs\/[0-9a-f]{64}\.(?:conversation|bundle)\.age|revisions\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{64}\.json|manifests\/[a-z0-9][a-z0-9._-]{0,63}\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json)$/,
     "Invalid capsule storage key",
   );
 export type StorageKey = z.infer<typeof storageKeySchema>;
+
+const MANIFEST_STORAGE_KEY_RE =
+  /^manifests\/([a-z0-9][a-z0-9._-]{0,63})\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.json$/;
+
+export function parseManifestStorageKey(key: string): { hostId: HostId; sessionId: UUID } | null {
+  const match = MANIFEST_STORAGE_KEY_RE.exec(key);
+  if (!match) return null;
+  return { hostId: match[1], sessionId: match[2] };
+}
 
 export function blobStorageKey(kind: BlobKind, sha256: Digest): string {
   return `blobs/${sha256}.${kind}.age`;

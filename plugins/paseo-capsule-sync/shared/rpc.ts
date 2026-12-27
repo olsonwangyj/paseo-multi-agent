@@ -35,6 +35,20 @@ export type AncestryRelation = z.infer<typeof ancestryRelationSchema>;
 export const resumeModeSchema = z.enum(["full", "conversation-only", "fork"]);
 export type ResumeMode = z.infer<typeof resumeModeSchema>;
 
+export const capsuleHostHeadSchema = z.strictObject({
+  hostId: hostIdSchema,
+  rev: digestSchema,
+  parentRev: digestSchema.nullable(),
+  generation: z.number().int().min(1),
+  capturedAt: timestampSchema,
+  state: capsuleStateSchema,
+  codeStatus: codeStatusSchema,
+  hasBundle: z.boolean(),
+  relation: ancestryRelationSchema,
+  pendingLocal: z.boolean().default(false),
+});
+export type CapsuleHostHead = z.infer<typeof capsuleHostHeadSchema>;
+
 export const capsuleSummaryItemSchema = z.strictObject({
   sessionId: uuidSchema,
   rev: digestSchema,
@@ -50,6 +64,7 @@ export const capsuleSummaryItemSchema = z.strictObject({
   peerRev: digestSchema.nullable(),
   peerCapturedAt: timestampSchema.nullable(),
   peerSourceHost: hostIdSchema.nullable(),
+  headsByHost: z.record(hostIdSchema, capsuleHostHeadSchema),
   pendingLocal: z.boolean(),
 });
 export type CapsuleSummaryItem = z.infer<typeof capsuleSummaryItemSchema>;
@@ -62,6 +77,7 @@ export const listCapsulesRpc = defineRpc({
   }),
   output: z.strictObject({
     hostId: hostIdSchema,
+    knownHosts: z.array(hostIdSchema),
     items: z.array(capsuleSummaryItemSchema),
     warnings: z.array(z.string().max(256)),
   }),
@@ -86,8 +102,8 @@ export const inspectCapsuleRpc = defineRpc({
     sessionId: uuidSchema,
     rev: digestSchema,
     sourceHost: hostIdSchema,
-    sourceOS: z.enum(["darwin", "win32"]),
-    sourceShell: z.enum(["zsh", "powershell"]),
+    sourceOS: z.enum(["darwin", "win32", "linux"]),
+    sourceShell: z.enum(["zsh", "powershell", "bash", "sh"]),
     capturedAt: timestampSchema,
     state: capsuleStateSchema,
     codeStatus: codeStatusSchema,
