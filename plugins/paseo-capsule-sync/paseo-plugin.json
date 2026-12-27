@@ -2,7 +2,7 @@
   "id": "paseo-capsule-sync",
   "name": "Capsule Sync",
   "description": "Encrypted, serverless cross-machine handoff for Paseo conversations and Git worktrees.",
-  "media": [],
+  "media": ["assets/screenshot-en.png"],
   "requirements": {
     "paseo": ">=0.22.4"
   }
