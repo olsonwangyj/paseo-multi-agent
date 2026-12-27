@@ -1,0 +1,43 @@
+{
+  "name": "paseo-orchestrator-kit",
+  "version": "0.1.0",
+  "description": "Routes agent tasks using live model availability and quota, runs expert councils, and provides configurable workflow instructions and guardrails.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/olsonwangyj/paseo-multi-agent.git",
+    "directory": "plugins/paseo-orchestrator-kit"
+  },
+  "homepage": "https://github.com/olsonwangyj/paseo-multi-agent/tree/main/plugins/paseo-orchestrator-kit",
+  "bugs": {
+    "url": "https://github.com/olsonwangyj/paseo-multi-agent/issues"
+  },
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "README.md",
+    "LICENSE",
+    "index.client.tsx",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/client": "0.22.4",
+    "@getpaseo/plugin": "0.22.4",
+    "@getpaseo/protocol": "0.22.4",
+    "@tanstack/react-query": "^5.90.11",
+    "@types/node": "^22.10.0",
+    "@types/react": "~19.2.0",
+    "react": "19.1.0",
+    "react-native": "0.81.5",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "zod": "4.6.7"
+  }
+}
