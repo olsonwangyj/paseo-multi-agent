@@ -26,6 +26,10 @@ export class KitEventBus {
     subscriber: KitEventSubscriber,
     initialStatus: KitStatus,
   ): () => void {
+    if (subscriber.signal.aborted) {
+      return () => undefined;
+    }
+
     this.subscribers.add(subscriber);
 
     const snapshotEvent: KitEvent = {
@@ -34,11 +38,9 @@ export class KitEventBus {
       status: initialStatus,
     };
 
-    if (!subscriber.signal.aborted) {
-      void subscriber.push(snapshotEvent).catch(() => {
-        this.subscribers.delete(subscriber);
-      });
-    }
+    void subscriber.push(snapshotEvent).catch(() => {
+      this.subscribers.delete(subscriber);
+    });
 
     const onAbort = () => {
       this.subscribers.delete(subscriber);

@@ -51,6 +51,7 @@ export class CatalogService {
   private readonly now: () => number;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, Promise<CatalogSnapshot>>();
+  private cacheGeneration = 0;
   private unsubscribeProvider: (() => void) | null = null;
   private subscribedApi: PaseoApi | null = null;
 
@@ -77,7 +78,9 @@ export class CatalogService {
   }
 
   invalidateAll(): void {
+    this.cacheGeneration += 1;
     this.cache.clear();
+    this.inflight.clear();
   }
 
   dispose(): void {
@@ -114,14 +117,17 @@ export class CatalogService {
       }
     }
 
+    const startGen = this.cacheGeneration;
     const run = this.discoverFresh(paseo, settings, cooldowns, options);
     this.inflight.set(cacheKey, run);
     try {
       const snapshot = await run;
-      this.cache.set(cacheKey, {
-        expiresAtMs: this.now() + this.cacheTtlMs,
-        snapshot,
-      });
+      if (this.cacheGeneration === startGen) {
+        this.cache.set(cacheKey, {
+          expiresAtMs: this.now() + this.cacheTtlMs,
+          snapshot,
+        });
+      }
       return snapshot;
     } finally {
       if (this.inflight.get(cacheKey) === run) {

@@ -41,23 +41,39 @@ export const defaultGitBranchResolver: BranchResolver = async (cwd, signal) => {
   }
 };
 
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
 function extractGitSubcommand(tokens: readonly string[]): {
   subcommand: string | null;
   args: string[];
-  overrideCwd: string | null;
+  hasExternalRepoOverride: boolean;
 } {
-  // Skip `git` and any global flags before subcommand (e.g. -C <dir>, -c k=v, --git-dir=...)
   let idx = 1;
-  let overrideCwd: string | null = null;
+  let hasExternalRepoOverride = false;
   while (idx < tokens.length) {
     const tok = tokens[idx];
-    if (tok === "-C" && idx + 1 < tokens.length) {
-      overrideCwd = tokens[idx + 1];
+    if (GIT_GLOBAL_VALUE_FLAGS.has(tok) && idx + 1 < tokens.length) {
+      if (tok === "-C" || tok === "--git-dir" || tok === "--work-tree") {
+        hasExternalRepoOverride = true;
+      }
       idx += 2;
       continue;
     }
-    if ((tok === "-c" || tok === "--git-dir" || tok === "--work-tree") && idx + 1 < tokens.length) {
-      idx += 2;
+    if (
+      tok.startsWith("--git-dir=") ||
+      tok.startsWith("--work-tree=") ||
+      tok.startsWith("-C") && tok.length > 2
+    ) {
+      hasExternalRepoOverride = true;
+      idx += 1;
       continue;
     }
     if (tok.startsWith("-")) {
@@ -67,10 +83,10 @@ function extractGitSubcommand(tokens: readonly string[]): {
     return {
       subcommand: tok.toLowerCase(),
       args: tokens.slice(idx + 1),
-      overrideCwd,
+      hasExternalRepoOverride,
     };
   }
-  return { subcommand: null, args: [], overrideCwd };
+  return { subcommand: null, args: [], hasExternalRepoOverride };
 }
 
 function isProtectedBranch(
@@ -104,7 +120,9 @@ export async function evaluateGitSegments(
 
   for (const seg of segments) {
     if (seg.executable !== "git") continue;
-    const { subcommand, args, overrideCwd } = extractGitSubcommand(seg.tokens);
+    const { subcommand, args, hasExternalRepoOverride } = extractGitSubcommand(
+      seg.tokens,
+    );
     if (!subcommand) continue;
 
     if (subcommand === "push") {
@@ -121,6 +139,7 @@ export async function evaluateGitSegments(
           arg === "-f" ||
           arg === "--force" ||
           arg === "--force-if-includes" ||
+          arg === "--mirror" ||
           /^-[a-zA-Z]*f[a-zA-Z]*$/.test(arg)
         ) {
           hasForceFlag = true;
@@ -158,10 +177,13 @@ export async function evaluateGitSegments(
       const hasHard = args.some((a) => a === "--hard");
       if (!hasHard || guards.hardReset === "off") continue;
 
-      let branch: string | null = context.branchHint ?? null;
-      const effectiveCwd = overrideCwd ?? context.cwd;
-      if (!branch && effectiveCwd) {
-        branch = await resolveBranch(effectiveCwd, context.signal);
+      let branch: string | null = null;
+      // Never trust the outer workspace branch hint or invoke git in an unverified -C / --git-dir path
+      if (!hasExternalRepoOverride) {
+        branch = context.branchHint ?? null;
+        if (!branch && context.cwd) {
+          branch = await resolveBranch(context.cwd, context.signal);
+        }
       }
 
       if (branch) {
@@ -173,7 +195,6 @@ export async function evaluateGitSegments(
           };
         }
       } else {
-        // Branch cannot be verified: follow configured unknownBranch policy
         if (guards.unknownBranch === "protect") {
           return {
             rule: "hard-reset",

@@ -11,6 +11,7 @@ import {
   type Proposal,
   type RoundEntry,
 } from "../../shared/council";
+import type { CouncilDraft } from "../../shared/rpc";
 import {
   COUNCIL_CARD_KIND,
   COUNCIL_CARD_VERSION,
@@ -68,15 +69,31 @@ export interface StartCouncilInput {
   requestId: string;
   workspaceId: string;
   agentId?: string;
+  draftId?: string;
   question: string;
   billingApproved?: boolean;
 }
+
+export interface StartCouncilResult {
+  runId: string;
+  status: CouncilStatus;
+  reused: boolean;
+}
+
+const MAX_REQUEST_ID_CACHE = 100;
+const MAX_RUN_PROMISE_CACHE = 20;
+const MAX_PENDING_DRAFTS = 20;
+const PENDING_DRAFT_TTL_MS = 15 * 60_000;
 
 function withTimeout<T>(
   promise: Promise<T>,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<{ timedOut: true } | { aborted: true } | { timedOut: false; aborted: false; value: T }> {
+): Promise<
+  | { timedOut: true }
+  | { aborted: true }
+  | { timedOut: false; aborted: false; value: T }
+> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       resolve({ aborted: true });
@@ -119,8 +136,11 @@ export class CouncilCoordinator {
   private readonly onCouncilChanged?: (runId: string) => void;
 
   private activeRun: ActiveRunControl | null = null;
+  private startingLock = false;
+  private readonly inFlightStarts = new Map<string, Promise<StartCouncilResult>>();
   private readonly requestIdToRunId = new Map<string, string>();
   private readonly runPromises = new Map<string, Promise<CouncilRun>>();
+  private readonly pendingDrafts = new Map<string, CouncilDraft>();
 
   constructor(deps: CouncilCoordinatorDeps) {
     this.getSettings = deps.getSettings;
@@ -135,21 +155,68 @@ export class CouncilCoordinator {
     return this.activeRun ? new Set([this.activeRun.runId]) : new Set();
   }
 
-  getActiveSummary(): {
-    runId: string;
-    status: CouncilStatus;
-    roundsCompleted: number;
-  } | null {
-    if (!this.activeRun) return null;
-    return {
-      runId: this.activeRun.runId,
-      status: "preparing",
-      roundsCompleted: 0,
-    };
-  }
-
   waitForRun(runId: string): Promise<CouncilRun> | undefined {
     return this.runPromises.get(runId);
+  }
+
+  // --- Short-lived in-memory drafts for /council <question> approval flow ---
+
+  private pruneExpiredDrafts(): void {
+    const nowMs = this.now();
+    for (const [id, draft] of this.pendingDrafts.entries()) {
+      if (nowMs - Date.parse(draft.createdAt) >= PENDING_DRAFT_TTL_MS) {
+        this.pendingDrafts.delete(id);
+      }
+    }
+    while (this.pendingDrafts.size > MAX_PENDING_DRAFTS) {
+      const oldest = this.pendingDrafts.keys().next().value;
+      if (!oldest) break;
+      this.pendingDrafts.delete(oldest);
+    }
+  }
+
+  stageDraft(input: {
+    workspaceId: string;
+    agentId?: string;
+    question: string;
+  }): { draftId: string } {
+    this.pruneExpiredDrafts();
+    const draftId = crypto.randomUUID();
+    const draft: CouncilDraft = {
+      draftId,
+      workspaceId: input.workspaceId,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
+      question: input.question.trim().slice(0, COUNCIL_LIMITS.maxQuestionChars),
+      createdAt: new Date(this.now()).toISOString(),
+    };
+    this.pendingDrafts.set(draftId, draft);
+    return { draftId };
+  }
+
+  getDraft(draftId: string): CouncilDraft | null {
+    this.pruneExpiredDrafts();
+    return this.pendingDrafts.get(draftId) ?? null;
+  }
+
+  private rememberRequestId(requestId: string, runId: string): void {
+    if (this.requestIdToRunId.has(requestId)) {
+      this.requestIdToRunId.delete(requestId);
+    }
+    this.requestIdToRunId.set(requestId, runId);
+    while (this.requestIdToRunId.size > MAX_REQUEST_ID_CACHE) {
+      const oldest = this.requestIdToRunId.keys().next().value;
+      if (!oldest) break;
+      this.requestIdToRunId.delete(oldest);
+    }
+  }
+
+  private rememberRunPromise(runId: string, promise: Promise<CouncilRun>): void {
+    this.runPromises.set(runId, promise);
+    while (this.runPromises.size > MAX_RUN_PROMISE_CACHE) {
+      const oldest = this.runPromises.keys().next().value;
+      if (!oldest || oldest === this.activeRun?.runId) break;
+      this.runPromises.delete(oldest);
+    }
   }
 
   async preview(paseo: PaseoApi, workspaceId: string) {
@@ -163,10 +230,53 @@ export class CouncilCoordinator {
     return previewCouncilPanel(catalog, settings, cooldowns, nowMs);
   }
 
-  async start(
+  start(
     paseo: PaseoApi,
     input: StartCouncilInput,
-  ): Promise<{ runId: string; status: CouncilStatus; reused: boolean }> {
+  ): Promise<StartCouncilResult> {
+    // Synchronous TOCTOU guards BEFORE any await:
+    // 1. Coalesce concurrent duplicate requestId calls immediately
+    const inflight = this.inFlightStarts.get(input.requestId);
+    if (inflight) {
+      return inflight.then((res) => ({
+        runId: res.runId,
+        status: res.status,
+        reused: true,
+      }));
+    }
+
+    // 2. If another start is already in flight or active for a DIFFERENT requestId, reject synchronously
+    const knownRunId = this.requestIdToRunId.get(input.requestId);
+    if (!knownRunId && (this.startingLock || this.activeRun)) {
+      return Promise.reject(
+        new Error("Another expert council run is already in progress."),
+      );
+    }
+
+    if (!knownRunId) {
+      this.startingLock = true;
+    }
+
+    const startPromise = this.startInternal(paseo, input, !knownRunId).finally(
+      () => {
+        if (!knownRunId) {
+          this.startingLock = false;
+        }
+        if (this.inFlightStarts.get(input.requestId) === startPromise) {
+          this.inFlightStarts.delete(input.requestId);
+        }
+      },
+    );
+
+    this.inFlightStarts.set(input.requestId, startPromise);
+    return startPromise;
+  }
+
+  private async startInternal(
+    paseo: PaseoApi,
+    input: StartCouncilInput,
+    acquiredLock: boolean,
+  ): Promise<StartCouncilResult> {
     const settings = this.getSettings();
     if (!settings.council.enabled) {
       throw new Error("Expert council is disabled in settings.");
@@ -199,7 +309,7 @@ export class CouncilCoordinator {
       (c) => c.requestId === input.requestId,
     );
     if (persistedDup) {
-      this.requestIdToRunId.set(input.requestId, persistedDup.id);
+      this.rememberRequestId(input.requestId, persistedDup.id);
       return {
         runId: persistedDup.id,
         status: persistedDup.status,
@@ -208,7 +318,7 @@ export class CouncilCoordinator {
     }
 
     // 2. Enforce max 1 concurrent run per host
-    if (this.activeRun) {
+    if (this.activeRun || (!acquiredLock && this.startingLock)) {
       throw new Error("Another expert council run is already in progress.");
     }
 
@@ -234,10 +344,18 @@ export class CouncilCoordinator {
       );
     }
 
-    if (preview.requiresBillingApproval && !input.billingApproved) {
+    if (
+      preview.requiresBillingApproval &&
+      !input.billingApproved &&
+      !settings.council.preapprovedBilling
+    ) {
       throw new Error(
         "Billing review approval is required before starting an expert council.",
       );
+    }
+
+    if (input.draftId) {
+      this.pendingDrafts.delete(input.draftId);
     }
 
     const initialRun: CouncilRun = {
@@ -253,7 +371,7 @@ export class CouncilCoordinator {
       cleanup: "pending",
     };
 
-    this.requestIdToRunId.set(input.requestId, runId);
+    this.rememberRequestId(input.requestId, runId);
     await this.store.upsertCouncilRun(initialRun, settings.council.keepRuns);
     this.onCouncilChanged?.(runId);
 
@@ -276,7 +394,7 @@ export class CouncilCoordinator {
 
     control.promise = execution;
     this.activeRun = control;
-    this.runPromises.set(runId, execution);
+    this.rememberRunPromise(runId, execution);
 
     void execution.finally(() => {
       if (this.activeRun?.runId === runId) {
@@ -308,6 +426,7 @@ export class CouncilCoordinator {
   }
 
   async abortAll(): Promise<void> {
+    this.pendingDrafts.clear();
     if (!this.activeRun) return;
     const current = this.activeRun;
     current.aborted = true;
@@ -367,6 +486,17 @@ export class CouncilCoordinator {
         result: before - next.length,
       };
     });
+
+    if (runId && runId !== activeId) {
+      this.runPromises.delete(runId);
+    } else if (!runId) {
+      for (const id of Array.from(this.runPromises.keys())) {
+        if (id !== activeId) {
+          this.runPromises.delete(id);
+        }
+      }
+    }
+
     if (result > 0) {
       this.onCouncilChanged?.(runId ?? crypto.randomUUID());
     }
@@ -393,6 +523,7 @@ export class CouncilCoordinator {
     let run: CouncilRun = structuredClone(initialRun);
     const handles = new Map<number, PaseoAgentHandle>();
     const droppedSlots = new Set<number>();
+    const settledMissingAgentIds = new Set<string>();
     const workspace = paseo.workspaces.ref(run.workspaceId);
     const signal = control.abortController.signal;
 
@@ -407,7 +538,6 @@ export class CouncilCoordinator {
           const agentId = crypto.randomUUID();
           member.agentId = agentId;
 
-          // Record durable cleanup BEFORE issuing creation request
           await this.cleanup.registerPendingAgent(
             run.id,
             agentId,
@@ -436,7 +566,6 @@ export class CouncilCoordinator {
             },
           });
 
-          // Handle late creation after timeout/abort so orphaned agents are immediately archived
           const settled = await withTimeout(
             createPromise,
             roundTimeoutMs,
@@ -444,23 +573,23 @@ export class CouncilCoordinator {
           ).catch((err) => ({ error: err }));
 
           if ("error" in settled) {
+            settledMissingAgentIds.add(agentId);
             return { slot: member.slot, ok: false as const };
           }
-          if ("timedOut" in settled && settled.timedOut) {
-            // Attach late-settlement cleanup hook
+          if (
+            ("timedOut" in settled && settled.timedOut) ||
+            ("aborted" in settled && settled.aborted)
+          ) {
+            // Only remove cleanup record if lateHandle.archive() actually SUCCEEDS;
+            // if archiving fails, leave the durable cleanup record queued for retry!
             void createPromise
               .then(async (lateHandle) => {
-                await lateHandle.archive().catch(() => undefined);
-                await this.cleanup.markAgentArchivedExternally(agentId);
-              })
-              .catch(() => undefined);
-            return { slot: member.slot, ok: false as const };
-          }
-          if ("aborted" in settled && settled.aborted) {
-            void createPromise
-              .then(async (lateHandle) => {
-                await lateHandle.archive().catch(() => undefined);
-                await this.cleanup.markAgentArchivedExternally(agentId);
+                try {
+                  await lateHandle.archive();
+                  await this.cleanup.markAgentArchivedExternally(agentId);
+                } catch {
+                  // Keep cleanup record queued for reconciliation retry
+                }
               })
               .catch(() => undefined);
             return { slot: member.slot, ok: false as const };
@@ -490,7 +619,6 @@ export class CouncilCoordinator {
       );
       const validLabels = run.panel.map((m) => m.label);
 
-      // Helper to execute one synchronized round barrier across active participants
       const runBarrier = async (
         roundNumber: 1 | 2 | 3,
         promptForMember: (member: PanelMember) => string,
@@ -659,6 +787,18 @@ export class CouncilCoordinator {
                 ),
                 preferredProposal: parsed.preferredProposal,
               };
+              const check = validateAnonymizedText(
+                JSON.stringify(sanitizedCritique),
+                dictionary,
+              );
+              if (!check.valid) {
+                return {
+                  slot: member.slot,
+                  label: member.label,
+                  status: "invalid-output",
+                  errorCode: "anonymization_failed",
+                };
+              }
               return {
                 slot: member.slot,
                 label: member.label,
@@ -706,7 +846,7 @@ export class CouncilCoordinator {
         };
       };
 
-      // Round 1: Blind Proposals (identical prompt to all participants)
+      // Round 1
       run.status = "round-1";
       await persist();
       const round1Prompt = buildRound1Prompt(run.question);
@@ -734,7 +874,7 @@ export class CouncilCoordinator {
         return run;
       }
 
-      // Round 2: Anonymous Cross-Critique (identical anonymized packet to all participants)
+      // Round 2
       run.status = "round-2";
       await persist();
       const round2Prompt = buildRound2Prompt(run.question, validProposals);
@@ -754,7 +894,7 @@ export class CouncilCoordinator {
         return run;
       }
 
-      // Round 3: Forced Convergence (always runs as Round 3)
+      // Round 3
       const contentionPoints = extractContentionPoints(round2);
       run.status = "round-3";
       await persist();
@@ -773,7 +913,7 @@ export class CouncilCoordinator {
         return run;
       }
 
-      // Synthesis (deterministic TypeScript aggregation, no extra LLM call)
+      // Synthesis
       run.status = "synthesizing";
       await persist();
       run.resolution = synthesizeCouncilResolution(run.rounds);
@@ -791,15 +931,13 @@ export class CouncilCoordinator {
       run.errorCode = control.aborted ? "aborted_by_user" : "unexpected_error";
       return run;
     } finally {
-      // Cleanup in ALL termination paths
       run.completedAt = new Date(this.now()).toISOString();
       run.cleanup = await this.cleanup
-        .cleanupRun(paseo, run.id, protectedAgentIds)
+        .cleanupRun(paseo, run.id, protectedAgentIds, settledMissingAgentIds)
         .catch(() => "retry-required" as const);
 
       await this.persistRun(run, keepRuns).catch(() => undefined);
 
-      // Append concise timeline card to triggering agent if present; preserve dashboard results on failure
       if (run.triggerAgentId) {
         try {
           const card = buildCouncilTimelineCard(run);

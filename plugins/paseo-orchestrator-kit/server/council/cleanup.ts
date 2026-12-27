@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type { CleanupRecord, CleanupStatus } from "../../shared/council";
 import type { StateStore } from "../state-store";
 
@@ -10,6 +10,18 @@ export interface CleanupManagerOptions {
   store: StateStore;
   now?: () => number;
   onCleanupChanged?: () => void;
+}
+
+export interface ArchiveAgentOptions {
+  /**
+   * True when the coordinator knows the agent creation call already rejected/settled
+   * (so if agents.list confirms the agent does not exist, the record can be dropped cleanly).
+   */
+  creationSettled?: boolean;
+}
+
+export interface ReconcileOptions {
+  force?: boolean;
 }
 
 export class CouncilCleanupManager {
@@ -55,10 +67,38 @@ export class CouncilCleanupManager {
     this.onCleanupChanged?.();
   }
 
+  private async markRecordRetry(record: CleanupRecord): Promise<void> {
+    const nextAttempts = record.attempts + 1;
+    const backoffMs = Math.min(300_000, 10_000 * 2 ** Math.min(nextAttempts, 5));
+    const retryAfter = new Date(this.now() + backoffMs).toISOString();
+
+    await this.store.mutate((draft) => ({
+      state: {
+        ...draft,
+        cleanupQueue: draft.cleanupQueue.map((item) =>
+          item.runId === record.runId && item.agentId === record.agentId
+            ? { ...item, attempts: nextAttempts, retryAfter }
+            : item,
+        ),
+      },
+      result: undefined,
+    }));
+    this.onCleanupChanged?.();
+  }
+
+  private verifyOwnership(snapshot: PaseoAgent, runId: string): boolean {
+    const meta = snapshot.metadata ?? {};
+    return (
+      meta[COUNCIL_PURPOSE_KEY] === COUNCIL_PURPOSE_VALUE &&
+      meta[COUNCIL_RUN_ID_KEY] === runId
+    );
+  }
+
   async archiveOwnedAgent(
     paseo: PaseoApi,
     record: CleanupRecord,
     protectedAgentIds: ReadonlySet<string>,
+    options: ArchiveAgentOptions = {},
   ): Promise<boolean> {
     // Hard invariant: never archive a triggering user agent
     if (protectedAgentIds.has(record.agentId)) {
@@ -70,25 +110,49 @@ export class CouncilCleanupManager {
     const handle = paseo.agents.ref(record.agentId);
     try {
       const refreshed = await handle.refresh().catch(() => null);
-      const snapshot = refreshed?.agent ?? handle.current();
+      let snapshot: PaseoAgent | null = refreshed?.agent ?? handle.current();
 
-      if (snapshot) {
-        // Verify ownership metadata before archiving
-        const meta = snapshot.metadata ?? {};
-        const isOwnedCouncil =
-          meta[COUNCIL_PURPOSE_KEY] === COUNCIL_PURPOSE_VALUE &&
-          meta[COUNCIL_RUN_ID_KEY] === record.runId;
-        if (!isOwnedCouncil) {
-          // Do not archive an agent we do not provably own; drop stale record
-          await this.store.removeCleanupRecord(record.runId, record.agentId);
-          this.onCleanupChanged?.();
+      // If direct snapshot is null, NEVER blindly call archive().
+      // Verify via agents.list({ includeBackground: true }) instead.
+      if (!snapshot) {
+        let listedEntries: Array<{ agent: PaseoAgent }> | null = null;
+        try {
+          const listed = await paseo.agents.list({ includeBackground: true });
+          listedEntries = listed.entries ?? [];
+        } catch {
+          // Daemon/list unavailable: keep record queued with backoff for safe retry
+          await this.markRecordRetry(record);
           return false;
         }
-        if (snapshot.archivedAt) {
-          await this.store.removeCleanupRecord(record.runId, record.agentId);
-          this.onCleanupChanged?.();
-          return true;
+
+        const matched = listedEntries.find((e) => e.agent?.id === record.agentId);
+        if (!matched) {
+          // Agent does not exist in daemon list.
+          // Drop cleanly ONLY if creation has settled (failed/rejected or already retried after settlement);
+          // otherwise retain with backoff in case a late creation finishes shortly.
+          if (options.creationSettled || record.attempts >= 1) {
+            await this.store.removeCleanupRecord(record.runId, record.agentId);
+            this.onCleanupChanged?.();
+            return true;
+          }
+          await this.markRecordRetry(record);
+          return false;
         }
+
+        snapshot = matched.agent;
+      }
+
+      if (!this.verifyOwnership(snapshot, record.runId)) {
+        // Do not archive an agent we do not provably own; drop stale record
+        await this.store.removeCleanupRecord(record.runId, record.agentId);
+        this.onCleanupChanged?.();
+        return false;
+      }
+
+      if (snapshot.archivedAt) {
+        await this.store.removeCleanupRecord(record.runId, record.agentId);
+        this.onCleanupChanged?.();
+        return true;
       }
 
       await handle.archive();
@@ -96,22 +160,7 @@ export class CouncilCleanupManager {
       this.onCleanupChanged?.();
       return true;
     } catch {
-      const nextAttempts = record.attempts + 1;
-      const backoffMs = Math.min(300_000, 10_000 * 2 ** Math.min(nextAttempts, 5));
-      const retryAfter = new Date(this.now() + backoffMs).toISOString();
-
-      await this.store.mutate((draft) => ({
-        state: {
-          ...draft,
-          cleanupQueue: draft.cleanupQueue.map((item) =>
-            item.runId === record.runId && item.agentId === record.agentId
-              ? { ...item, attempts: nextAttempts, retryAfter }
-              : item,
-          ),
-        },
-        result: undefined,
-      }));
-      this.onCleanupChanged?.();
+      await this.markRecordRetry(record);
       return false;
     }
   }
@@ -120,6 +169,7 @@ export class CouncilCleanupManager {
     paseo: PaseoApi,
     runId: string,
     protectedAgentIds: ReadonlySet<string>,
+    settledMissingAgentIds: ReadonlySet<string> = new Set(),
   ): Promise<CleanupStatus> {
     const state = await this.store.loadSafe();
     const records = state.cleanupQueue.filter((r) => r.runId === runId);
@@ -128,7 +178,11 @@ export class CouncilCleanupManager {
     }
 
     const results = await Promise.all(
-      records.map((rec) => this.archiveOwnedAgent(paseo, rec, protectedAgentIds)),
+      records.map((rec) =>
+        this.archiveOwnedAgent(paseo, rec, protectedAgentIds, {
+          creationSettled: settledMissingAgentIds.has(rec.agentId),
+        }),
+      ),
     );
     const allDone = results.every(Boolean);
     return allDone ? "complete" : "retry-required";
@@ -138,10 +192,12 @@ export class CouncilCleanupManager {
     paseo: PaseoApi,
     activeRunIds: ReadonlySet<string>,
     protectedAgentIds: ReadonlySet<string> = new Set(),
-  ): Promise<{ archived: number; remaining: number }> {
+    options: ReconcileOptions = {},
+  ): Promise<{ archived: number; remaining: number; deferred: number }> {
     const state = await this.store.loadSafe();
     const nowMs = this.now();
     let archived = 0;
+    let deferred = 0;
 
     // 1. Discover any orphaned background council agents via agents.list
     const discoveredOrphans = new Map<string, CleanupRecord>();
@@ -174,7 +230,7 @@ export class CouncilCleanupManager {
       await this.store.addCleanupRecord(orphan).catch(() => undefined);
     }
 
-    // 2. Process all non-active persisted cleanup records
+    // 2. Process all non-active persisted cleanup records respecting retryAfter backoff
     const refreshedState = await this.store.loadSafe();
     const pending = refreshedState.cleanupQueue.filter(
       (r) => !activeRunIds.has(r.runId),
@@ -182,6 +238,14 @@ export class CouncilCleanupManager {
 
     const updatedRunIds = new Set<string>();
     for (const rec of pending) {
+      if (!options.force && rec.retryAfter) {
+        const retryAtMs = Date.parse(rec.retryAfter);
+        if (Number.isFinite(retryAtMs) && retryAtMs > nowMs) {
+          deferred += 1;
+          continue;
+        }
+      }
+
       const ok = await this.archiveOwnedAgent(paseo, rec, protectedAgentIds);
       if (ok) {
         archived += 1;
@@ -217,6 +281,7 @@ export class CouncilCleanupManager {
     return {
       archived,
       remaining: postState.cleanupQueue.length,
+      deferred,
     };
   }
 }

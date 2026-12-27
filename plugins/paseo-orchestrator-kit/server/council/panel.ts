@@ -353,9 +353,9 @@ export function previewCouncilPanel(
   }
 
   const labeledPanel = assignDeterministicLabels(seedForLabels, rawMembers);
-  const requiresBillingApproval = labeledPanel.some(
-    (m) => m.requiresBillingReview,
-  );
+  const requiresBillingApproval =
+    !settings.council.preapprovedBilling &&
+    labeledPanel.some((m) => m.requiresBillingReview);
   if (requiresBillingApproval) {
     warnings.push(
       "Billing classification is not verified by Paseo; review selected models before dispatch.",

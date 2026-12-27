@@ -357,6 +357,18 @@ export class OrchestratorRuntime {
     return this.council.preview(paseo, workspaceId);
   }
 
+  stageCouncilDraft(input: {
+    workspaceId: string;
+    agentId?: string;
+    question: string;
+  }) {
+    return this.council.stageDraft(input);
+  }
+
+  getCouncilDraft(draftId: string) {
+    return { draft: this.council.getDraft(draftId) };
+  }
+
   async startCouncil(paseo: PaseoApi, input: StartCouncilInput) {
     this.attachPaseo(paseo);
     return this.council.start(paseo, input);

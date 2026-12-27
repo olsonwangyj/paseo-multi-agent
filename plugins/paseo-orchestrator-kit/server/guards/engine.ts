@@ -12,7 +12,7 @@ import type {
 import type { GuardReasonCode, GuardRuleName } from "../../shared/guardrails";
 import type { OrchestratorSettings } from "../../shared/settings";
 import { resolveWorkspaceInfo } from "../sdk-adapter";
-import type { StateStore } from "../state-store";
+import { StateStoreError, type StateStore } from "../state-store";
 import {
   recordSanitizedAudit,
   sendSanitizedGuardNotification,
@@ -26,6 +26,7 @@ import {
   normalizeCommandRunRequest,
   normalizePermissionRequest,
   normalizeTerminalCreateRequest,
+  parseArgvSegments,
   parseShellSegments,
   type InspectionTarget,
 } from "./normalize";
@@ -44,6 +45,7 @@ export interface GuardrailsEngineDeps {
   notifications: PluginNotifications;
   now?: () => number;
   resolveBranch?: BranchResolver;
+  pendingDenialTtlMs?: number;
   onAuditChanged?: () => void;
 }
 
@@ -54,7 +56,7 @@ export class GuardrailsEngine {
   private readonly now: () => number;
   private readonly resolveBranch: BranchResolver;
   private readonly onAuditChanged?: () => void;
-  private readonly permissionCoordinator: PermissionGuardCoordinator;
+  readonly permissionCoordinator: PermissionGuardCoordinator;
 
   constructor(deps: GuardrailsEngineDeps) {
     this.getSettings = deps.getSettings;
@@ -67,6 +69,7 @@ export class GuardrailsEngine {
       store: deps.store,
       notifications: deps.notifications,
       now: this.now,
+      pendingDenialTtlMs: deps.pendingDenialTtlMs,
       onAuditChanged: deps.onAuditChanged,
     });
   }
@@ -89,7 +92,11 @@ export class GuardrailsEngine {
         (t): t is Extract<InspectionTarget, { kind: "shell" }> =>
           t.kind === "shell",
       )
-      .flatMap((t) => parseShellSegments(t.command));
+      .flatMap((t) =>
+        t.argv && t.argv.length > 0
+          ? parseArgvSegments(t.argv)
+          : parseShellSegments(t.command),
+      );
 
     // Check secret rules first, then git rules
     const secretMatch = evaluateSecretTargets(targets, segments, settings);
@@ -178,42 +185,53 @@ export class GuardrailsEngine {
     if (!match) return;
 
     if (match.mode === "audit-only") {
-      await recordSanitizedAudit(
+      try {
+        await recordSanitizedAudit(
+          this.store,
+          {
+            rule: match.rule,
+            source: "terminal",
+            mode: "audit-only",
+            outcome: "observed",
+            reasonCode: match.reasonCode,
+            workspaceId: request.workspaceId,
+          },
+          this.now(),
+        );
+        this.onAuditChanged?.();
+      } catch (err) {
+        // Never allow a corrupt/locked state file to turn audit-only into a hard launch block
+        if (!(err instanceof StateStoreError)) throw err;
+      }
+      return;
+    }
+
+    let entryId = "unpersisted";
+    try {
+      const entry = await recordSanitizedAudit(
         this.store,
         {
           rule: match.rule,
           source: "terminal",
-          mode: "audit-only",
-          outcome: "observed",
+          mode: "deny",
+          outcome: "launch-rejected",
           reasonCode: match.reasonCode,
           workspaceId: request.workspaceId,
         },
         this.now(),
       );
+      entryId = entry.id;
       this.onAuditChanged?.();
-      return;
+    } catch (err) {
+      if (!(err instanceof StateStoreError)) throw err;
     }
-
-    const entry = await recordSanitizedAudit(
-      this.store,
-      {
-        rule: match.rule,
-        source: "terminal",
-        mode: "deny",
-        outcome: "launch-rejected",
-        reasonCode: match.reasonCode,
-        workspaceId: request.workspaceId,
-      },
-      this.now(),
-    );
-    this.onAuditChanged?.();
 
     if (settings.guards.notify) {
       await sendSanitizedGuardNotification(
         this.notifications,
         match.rule,
         "launch-rejected",
-        `guard-terminal-${entry.id}`,
+        `guard-terminal-${entryId}`,
       );
     }
 
@@ -242,42 +260,52 @@ export class GuardrailsEngine {
     if (!match) return;
 
     if (match.mode === "audit-only") {
-      await recordSanitizedAudit(
+      try {
+        await recordSanitizedAudit(
+          this.store,
+          {
+            rule: match.rule,
+            source: "command",
+            mode: "audit-only",
+            outcome: "observed",
+            reasonCode: match.reasonCode,
+            workspaceId: request.workspaceId,
+          },
+          this.now(),
+        );
+        this.onAuditChanged?.();
+      } catch (err) {
+        if (!(err instanceof StateStoreError)) throw err;
+      }
+      return;
+    }
+
+    let entryId = "unpersisted";
+    try {
+      const entry = await recordSanitizedAudit(
         this.store,
         {
           rule: match.rule,
           source: "command",
-          mode: "audit-only",
-          outcome: "observed",
+          mode: "deny",
+          outcome: "launch-rejected",
           reasonCode: match.reasonCode,
           workspaceId: request.workspaceId,
         },
         this.now(),
       );
+      entryId = entry.id;
       this.onAuditChanged?.();
-      return;
+    } catch (err) {
+      if (!(err instanceof StateStoreError)) throw err;
     }
-
-    const entry = await recordSanitizedAudit(
-      this.store,
-      {
-        rule: match.rule,
-        source: "command",
-        mode: "deny",
-        outcome: "launch-rejected",
-        reasonCode: match.reasonCode,
-        workspaceId: request.workspaceId,
-      },
-      this.now(),
-    );
-    this.onAuditChanged?.();
 
     if (settings.guards.notify) {
       await sendSanitizedGuardNotification(
         this.notifications,
         match.rule,
         "launch-rejected",
-        `guard-command-${entry.id}`,
+        `guard-command-${entryId}`,
       );
     }
 

@@ -7,6 +7,8 @@ import {
   cooldownClearRpc,
   councilAbortRpc,
   councilClearRpc,
+  councilDraftCreateRpc,
+  councilDraftGetRpc,
   councilGetRpc,
   councilListRpc,
   councilPreviewRpc,
@@ -100,6 +102,12 @@ export function createServerContribution(
     );
     server.handle(councilPreviewRpc, async (input, { paseo }) =>
       runtime.previewCouncil(paseo, input.workspaceId),
+    );
+    server.handle(councilDraftCreateRpc, async (input) =>
+      runtime.stageCouncilDraft(input),
+    );
+    server.handle(councilDraftGetRpc, async (input) =>
+      runtime.getCouncilDraft(input.draftId),
     );
     server.handle(councilStartRpc, async (input, { paseo }) =>
       runtime.startCouncil(paseo, input),

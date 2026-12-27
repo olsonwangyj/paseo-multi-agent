@@ -95,6 +95,7 @@ export const settingsSchema = z
         roundSeconds: z.int().min(15).max(300).default(90),
         keepRuns: z.int().min(0).max(50).default(10),
         strictReadOnly: z.boolean().default(false),
+        preapprovedBilling: z.boolean().default(false),
       })
       .prefault({}),
 

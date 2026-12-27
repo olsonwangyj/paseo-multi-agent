@@ -105,12 +105,44 @@ export const councilPreviewRpc = defineRpc({
   output: councilPreviewOutputSchema,
 });
 
+export const councilDraftSchema = z.strictObject({
+  draftId: z.uuid(),
+  workspaceId: idSchema,
+  agentId: idSchema.optional(),
+  question: z.string().min(1).max(COUNCIL_LIMITS.maxQuestionChars),
+  createdAt: z.iso.datetime(),
+});
+export type CouncilDraft = z.output<typeof councilDraftSchema>;
+
+export const councilDraftCreateRpc = defineRpc({
+  name: "council.draft.create",
+  input: z.strictObject({
+    workspaceId: idSchema,
+    agentId: idSchema.optional(),
+    question: z.string().min(1).max(COUNCIL_LIMITS.maxQuestionChars),
+  }),
+  output: z.strictObject({
+    draftId: z.uuid(),
+  }),
+});
+
+export const councilDraftGetRpc = defineRpc({
+  name: "council.draft.get",
+  input: z.strictObject({
+    draftId: z.uuid(),
+  }),
+  output: z.strictObject({
+    draft: councilDraftSchema.nullable(),
+  }),
+});
+
 export const councilStartRpc = defineRpc({
   name: "council.start",
   input: z.strictObject({
     requestId: z.string().min(1).max(128),
     workspaceId: idSchema,
     agentId: idSchema.optional(),
+    draftId: z.uuid().optional(),
     question: z.string().min(1).max(COUNCIL_LIMITS.maxQuestionChars),
     billingApproved: z.boolean().default(false),
   }),
