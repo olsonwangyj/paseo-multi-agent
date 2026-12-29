@@ -1,7 +1,7 @@
 {
   "name": "paseo-orchestrator-kit",
   "version": "0.1.0",
-  "description": "Routes agent tasks using live model availability and quota, runs expert councils, and provides configurable workflow instructions and guardrails.",
+  "description": "Routes agent tasks using live model availability and quota, runs expert councils, and provides code-level guardrails.",
   "license": "MIT",
   "repository": {
     "type": "git",
