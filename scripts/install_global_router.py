@@ -112,8 +112,12 @@ def resolve_paseo_cmd() -> Optional[str]:
     return shutil.which("paseo")
 
 
-def sync_orchestrator_profile(profile_id: str, reload_daemon: bool) -> None:
-    prompt_path = repo_root() / "prompts" / "orchestrator-system-prompt.txt"
+def sync_orchestrator_profile(
+    profile_id: str,
+    reload_daemon: bool,
+    prompt_file: Optional[Path] = None,
+) -> None:
+    prompt_path = prompt_file if prompt_file is not None else (repo_root() / "AGENTS.md")
     if not prompt_path.is_file():
         raise FileNotFoundError(f"Orchestrator prompt not found: {prompt_path}")
     prompt_text = prompt_path.read_text(encoding="utf-8").strip()
@@ -170,7 +174,12 @@ def main() -> int:
     parser.add_argument(
         "--sync-profile",
         action="store_true",
-        help="Sync prompts/orchestrator-system-prompt.txt into ~/.paseo/config.json and reload Paseo.",
+        help="Sync AGENTS.md (or --prompt-file) into ~/.paseo/config.json and reload Paseo.",
+    )
+    parser.add_argument(
+        "--prompt-file",
+        default=None,
+        help="Optional custom prompt file path when --sync-profile is set (default: repo AGENTS.md).",
     )
     parser.add_argument(
         "--profile-id",
@@ -186,7 +195,8 @@ def main() -> int:
 
     install_router_files()
     if args.sync_profile:
-        sync_orchestrator_profile(args.profile_id, reload_daemon=not args.no_reload)
+        prompt_override = Path(args.prompt_file).resolve() if args.prompt_file else None
+        sync_orchestrator_profile(args.profile_id, reload_daemon=not args.no_reload, prompt_file=prompt_override)
     return 0
 
 

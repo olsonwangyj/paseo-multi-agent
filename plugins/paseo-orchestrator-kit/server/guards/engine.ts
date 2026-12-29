@@ -98,9 +98,10 @@ export class GuardrailsEngine {
           : parseShellSegments(t.command),
       );
 
-    // Check secret rules first, then git rules
+    // Evaluate secret rules first; only short-circuit immediately on a `deny` match
+    // so an `audit-only` secret match can never suppress a `deny`-mode Git rule in compound commands.
     const secretMatch = evaluateSecretTargets(targets, segments, settings);
-    if (secretMatch) {
+    if (secretMatch?.mode === "deny") {
       return secretMatch;
     }
 
@@ -116,11 +117,11 @@ export class GuardrailsEngine {
       signal: context.signal,
       resolveBranch: this.resolveBranch,
     });
-    if (gitMatch) {
+    if (gitMatch?.mode === "deny") {
       return gitMatch;
     }
 
-    return null;
+    return secretMatch ?? gitMatch ?? null;
   }
 
   async onPermissionBefore(

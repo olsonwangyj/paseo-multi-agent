@@ -402,3 +402,52 @@ test("Waiting terminal and command hooks reject matching launches and handle all
     await fs.rm(env.dir, { recursive: true, force: true });
   }
 });
+
+test("Deny-mode Git guardrail is never suppressed by an audit-only secret match in compound commands", async () => {
+  const env = await makeGuardEnv({
+    secretRead: "audit-only",
+    forcePush: "deny",
+    hardReset: "deny",
+    notify: true,
+  });
+  try {
+    const agent = makeHookAgent();
+
+    await env.engine.onPermissionBefore(
+      agent,
+      shellPerm("mix-1", "cat .env && git push --force origin main"),
+      env.harness.paseo,
+    );
+    assert.equal(env.harness.permissionResponses.length, 1);
+    assert.equal(env.harness.permissionResponses[0].response.behavior, "deny");
+
+    await env.engine.onPermissionAfter(agent, "mix-1", { behavior: "deny" });
+    const state = await env.store.load();
+    assert.equal(state.audit.length, 1);
+    assert.equal(state.audit[0].rule, "force-push");
+    assert.equal(state.audit[0].outcome, "denial-confirmed");
+
+    // Notification must fire and contain zero raw command or filename substrings
+    assert.equal(env.harness.notificationsSent.length, 1);
+    const notifText = JSON.stringify(env.harness.notificationsSent);
+    assert.equal(notifText.includes(".env"), false);
+    assert.equal(notifText.includes("git push"), false);
+
+    // Waiting command hook must also reject compound audit-only + deny command
+    await assert.rejects(
+      env.engine.onCommandRunBefore(
+        {
+          workspaceId: "ws-1",
+          cwd: env.dir,
+          purpose: "setup",
+          command: "cat .env && git reset --hard HEAD~1",
+          env: {},
+        },
+        env.harness.paseo,
+      ),
+      /rejected by Orchestrator Kit guardrail \(hard-reset\)/i,
+    );
+  } finally {
+    await fs.rm(env.dir, { recursive: true, force: true });
+  }
+});
