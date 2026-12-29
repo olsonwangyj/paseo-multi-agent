@@ -4,13 +4,12 @@ Encrypted, serverless multi-machine handoff for [Paseo](https://paseo.sh) conver
 
 ## Features
 
-- **Multi-host N-machine sync**: Assign any lowercase host identifier (such as `work-laptop`, `home-desktop`, or `studio-box`) to each computer. Capsule Sync automatically discovers all peer host manifests, tracks signed revision ancestry across hosts, and surfaces per-host branches if multiple machines diverge.
-- **Zero-touch background capture**: Captures conversations on `agent.turn.before`, periodic active-turn checkpoints, `agent.turn.after`, and `agent.close.after` with zero LLM calls.
-- **3-layer Git fidelity**: Uses an isolated temporary `GIT_INDEX_FILE` and shadow bare object store to bundle unpushed commits, staged index changes, unstaged edits, and permitted untracked files without touching the source `.git/index`, `HEAD`, or branches.
-- **Security-first pipeline**: Path denylists (`.env*`, `*.pem`, `*.key`, `id_*`, `*.p12`, `*secret*`, `*token*`, `*credential*`, `.git/`, `node_modules/`), regex + Shannon-entropy redaction, client-side `age` encryption (classic X25519 and `age` v1.3+ post-quantum hybrid keys), Ed25519 manifest signing, and OS native secret storage (Windows DPAPI / macOS Keychain).
-- **Zero-dependency Cloudflare R2 / S3 transport**: Built-in AWS SigV4 client using Node.js `node:crypto` and native `fetch()`, atomic manifest publication (`If-Match` / `If-None-Match`), persistent offline retry queue, daily PUT budget circuit breaker, and a `local-dir` backend option.
-- **Wake auto-restore & safe fresh-worktree resume**: Polls peer manifests on wake, verifies signatures and revision ancestry, detects forks (`Diverged`), restores code into a fresh isolated Git worktree with zero synthetic commits, injects bounded cross-OS context, and never triggers automatic LLM turns or replays interrupted commands.
-- **Uncluttered UI**: Open the Capsule Sync screen anytime via Command Center (**Open Capsule Sync**), the `/resume [host-id]` slash command, or by clicking a peer capsule notification.
+- **Automatic capture**: Checkpoints conversations and code at the start and end of each turn, periodically during long turns, and when an agent closes. No LLM calls.
+- **Continues when a machine goes away**: When a peer goes offline for 60 seconds, its latest session is restored here into a fresh worktree with an idle agent that already has the context. Nothing runs until you send a message, and nothing is taken over while the peer is online, connecting, or unreachable for another reason. Peers your local Paseo daemon does not know count as gone once their capsule is closed or 10 minutes old.
+- **One session, many hops**: `A -> B -> A` and `A -> B -> C` handoffs stay one session with its earlier context. Sessions continued separately on two machines are shown as `Diverged` and never merged silently.
+- **Exact Git state**: Restores unpushed commits, staged, unstaged, and permitted untracked changes without touching the source index, `HEAD`, or branches. A missing base commit is fetched on resume, without hooks, tags, or ref updates.
+- **Encrypted and signed**: Secret files are excluded, text is redacted, payloads are encrypted with `age`, and manifests are signed with Ed25519. Secrets stay in Windows DPAPI or macOS Keychain.
+- **No server**: Uses your own Cloudflare R2 (S3) bucket or a shared local directory, with a persistent offline queue and a daily upload budget.
 
 ## Prerequisites
 
@@ -62,28 +61,34 @@ node scripts/setup-secrets.mjs --host work-laptop --status
 
 ### 3. Configure non-secret host settings in Paseo
 
-Open **Settings -> Plugins -> Capsule Sync** on each host and configure:
+Open **Settings -> Plugins -> Capsule Sync** on each host:
 
 | Setting | Example | Notes |
 | :--- | :--- | :--- |
-| Enable Capsule Sync | `On` | Activates background capture and wake polling |
-| Host identity | `work-laptop` or `home-desktop` | Unique lowercase ID (`a-z`, `0-9`, `.`, `_`, `-`) per computer |
-| Storage backend | `r2` | Or `local-dir` |
-| R2 Endpoint URL | `https://<account-id>.r2.cloudflarestorage.com` | Root S3 endpoint (no bucket suffix) |
-| R2 Bucket | `paseo-capsules` | Private bucket name |
-| Object Prefix | `paseo-capsule-sync/v1` | Match your R2 lifecycle rule prefix |
-| age Public Key | `age1...` or `age1pq1...` | Shared recipient key across all computers |
-| Trusted host signing keys (JSON) | `{ "work-laptop": "...", "home-desktop": "..." }` | Base64URL Ed25519 keys printed by `setup-secrets.mjs` (or copied via **Copy public key**) |
-| Auto-restore on wake | `On` | Pre-restores clean `peer_ahead` sessions into standby worktrees (zero LLM burn) |
-| Notify on peer capsules | `On` | Native Paseo notifications for restored and diverged sessions |
+| Enable Capsule Sync | `On` | Starts capture and peer polling |
+| Host ID | `work-laptop` | Unique lowercase ID (`a-z`, `0-9`, `.`, `_`, `-`) per computer |
+| Storage | `Cloudflare R2` | Or `Local directory` with a **Local path** |
+| Endpoint | `https://<account-id>.r2.cloudflarestorage.com` | Root S3 endpoint (no bucket suffix) |
+| Bucket | `paseo-capsules` | Private bucket name |
+| age public key | `age1...` or `age1pq1...` | Shared by all computers |
+| Trusted signing keys (JSON) | `{ "work-laptop": "...", "home-desktop": "..." }` | One key per host, from **Copy public key** or `setup-secrets.mjs` |
 
-Click **Save settings**, then run **Diagnostics -> Run checks** to verify Git, `age`, native secret store, settings, and R2 connectivity.
+Click **Save**, then **Validate**. It checks Git, `age`, secrets, settings, and storage, and lists only what failed.
 
-## Opening Capsule Sync
+**Advanced** holds the optional settings: R2 region and object prefix (the prefix must match your lifecycle rule), code and untracked file capture, automatic continuation, notifications, the worktree folder, a repository map for clones that are not found automatically, and the provider for resumed agents.
 
-- Run **Open Capsule Sync** from the Command Center.
-- Type `/resume` or `/resume <host-id>` in a workspace composer.
-- Click any peer capsule notification to jump straight to the restored agent or the Capsule Sync screen.
+### Upgrading
+
+Update the plugin on all computers together. Older versions reject capsules that carry the new `sourceServerId` field.
+
+## Usage
+
+- **Resume**: Run **Open Capsule Sync** from the Command Center, type `/resume` or `/resume <host-id>`, or click a notification. Select a capsule and press **Resume**. Extra choices appear only when they matter: several matching repositories, a missing base commit, or a diverged session.
+- **Capture now**: Type `/capture` in an agent composer. This is only needed when file changes are not detected, for example on some network drives.
+
+### When an old agent is archived
+
+After a session comes back to a computer that still has its older agent, that agent is archived only if everything in it is already contained in the new one: it is idle and quiet for 30 seconds, has no pending work or unarchived child agents, every checkpoint is uploaded, and its working tree matches the last upload. Otherwise it stays, and you are notified if its code has unsynced changes. Sending a message to an older agent starts a separate session. A peer being ahead never archives anything.
 
 ## Development & Verification
 
