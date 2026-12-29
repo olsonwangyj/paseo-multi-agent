@@ -63,6 +63,9 @@ export interface CaptureAgentOutcome {
   codeStatus: CodeStatus;
 }
 
+/** Conversation time of a capsule whose timeline could not be read: it vouches for no message. */
+const UNREAD_CONVERSATION_AT: Timestamp = "1970-01-01T00:00:00.000Z";
+
 async function fetchTimelineEntries(
   agentId: string,
   paseo?: PaseoApi,
@@ -190,8 +193,8 @@ export async function executeCapturePipeline(
     // Always align code & codeBlockReason with the current capture so capsule.code.bundle
     // NEVER disagrees with manifest.bundle.
     capsule = {
+      // Keeps its own `capturedAt`: the timeline could not be read, so newer messages may be missing.
       ...input.cachedCapsule,
-      capturedAt,
       lastTurn: input.cachedCapsule.lastTurn
         ? {
             ...input.cachedCapsule.lastTurn,
@@ -207,7 +210,7 @@ export async function executeCapturePipeline(
       sourceHost: settings.hostId,
       sourceOS,
       sourceShell,
-      capturedAt,
+      capturedAt: UNREAD_CONVERSATION_AT,
       cwd: input.cwd,
       repoTopLevel,
       agentTitle: input.agentTitle,

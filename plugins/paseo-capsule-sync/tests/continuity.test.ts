@@ -97,6 +97,28 @@ describe("Session continuity across hosts", () => {
     assert.equal((await restarted.runtime.listCapsules({})).items.length, 1);
   });
 
+  it("does not mark an agent closed when it reopens while its closing capture runs", async () => {
+    const a = cluster.start("a");
+    const { agent, sessionId, head } = await startSession(a);
+    const isClosed = () =>
+      (a.runtime as unknown as { agents: Map<string, { closed: boolean }> }).agents.get(agent.id)
+        ?.closed;
+
+    a.daemon.close(agent);
+    a.daemon.turn(agent, "Quick follow-up", "ok"); // Starts and ends before the close is captured.
+    await cluster.published("a", sessionId, head.generation + 1, "completed");
+    await settle();
+    assert.equal(isClosed(), false);
+
+    a.daemon.close(agent);
+    await a.daemon.open(agent); // Reopened, but no turn yet.
+    await settle();
+    assert.equal(isClosed(), false);
+
+    a.daemon.close(agent);
+    await waitFor(() => isClosed() === true, "the undisturbed close to finish");
+  });
+
   it("ignores background agents and child agents in every hook and in /capture", async () => {
     const a = cluster.start("a");
     const child = a.daemon.addAgent({ cwd, labels: { "paseo.parent-agent-id": "parent" } });

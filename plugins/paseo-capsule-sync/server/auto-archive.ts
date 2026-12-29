@@ -30,6 +30,8 @@ export type ArchiveOutcome =
 /** The last revision known to hold everything the old agent did. */
 export interface SyncedReference {
   rev: Digest;
+  /** When that revision's conversation was read; later messages are not part of it. */
+  capturedAt: string;
   /** Decrypted code metadata of that revision; null when it carried no code. */
   code: CodeSnapshotMeta | null;
   /** The old agent never took a turn, so its worktree is a restored copy on its own branch. */
@@ -64,6 +66,15 @@ function sameCode(reference: SyncedReference, current: CodeSnapshotMeta): boolea
     saved.workTree === current.workTree &&
     current.coverage === "exact"
   );
+}
+
+/** Whether the uploaded revision is known to hold the agent's latest user message. */
+function hasLatestMessage(reference: SyncedReference, agent: AgentSnapshot): boolean {
+  if (!agent.lastUserMessageAt) return true;
+  // An unused restored copy has no messages. If it has one, its turn went unobserved.
+  if (reference.restoredCopy) return false;
+  // An unparseable time is NaN, which fails the comparison and keeps the agent.
+  return Date.parse(agent.lastUserMessageAt) <= Date.parse(reference.capturedAt);
 }
 
 /**
@@ -134,10 +145,16 @@ export class SupersededAgentArchiver {
     let outcome: ArchiveOutcome;
     try {
       await this.waitForQuiescence(old);
-      const reason = this.deps.signal.aborted
-        ? "unverifiable"
-        : await this.checkSlowGuards(sessionId, old, successor);
-      outcome = reason ? skip(reason) : await this.archive(paseo, sessionId, old.id);
+      const reference = this.deps.signal.aborted
+        ? null
+        : await this.deps.loadSyncedReference(sessionId, old);
+      const reason = reference
+        ? await this.checkSlowGuards(sessionId, old, successor, reference)
+        : "unverifiable";
+      outcome =
+        reference && !reason
+          ? await this.archive(paseo, sessionId, old.id, reference)
+          : skip(reason ?? "unverifiable");
     } catch {
       outcome = skip("unverifiable");
     }
@@ -162,9 +179,8 @@ export class SupersededAgentArchiver {
     sessionId: UUID,
     old: AgentSnapshot,
     successor: CapsuleManifest,
+    reference: SyncedReference,
   ): Promise<ArchiveSkipReason | null> {
-    const reference = await this.deps.loadSyncedReference(sessionId, old);
-    if (!reference) return "unverifiable";
     if (!(await this.deps.isStrictDescendant(reference.rev, successor))) {
       return "not_strict_descendant";
     }
@@ -202,6 +218,7 @@ export class SupersededAgentArchiver {
     paseo: PaseoApi,
     sessionId: UUID,
     agentId: string,
+    reference: SyncedReference,
   ): Promise<ArchiveOutcome> {
     const ref = paseo.agents.ref(agentId);
     const all = await this.listAgents(paseo, true);
@@ -216,7 +233,7 @@ export class SupersededAgentArchiver {
     const reason =
       queue.items.length > 0
         ? "pending_work"
-        : this.checkLiveGuards(fresh, this.deps.getActivity(agentId), sessionId);
+        : this.checkLiveGuards(fresh, this.deps.getActivity(agentId), sessionId, reference);
     if (reason) return { agentId, archived: false, reason };
 
     this.retiring.add(agentId);
@@ -249,6 +266,7 @@ export class SupersededAgentArchiver {
     agent: AgentSnapshot,
     activity: { turnActive: boolean; lastTurnEndedAtMs: number | null },
     sessionId: UUID,
+    reference: SyncedReference,
   ): ArchiveSkipReason | null {
     if (!this.deps.isSuperseded(agent.id, sessionId)) return "session_changed";
     if (activity.turnActive || agent.activeTurn || (agent.status !== "idle" && agent.status !== "closed")) {
@@ -267,7 +285,10 @@ export class SupersededAgentArchiver {
       activity.lastTurnEndedAtMs ?? this.deps.startedAtMs,
     );
     if (!(this.now() - lastActivityMs >= this.quiescenceMs)) return "not_quiescent";
-    return this.deps.hasUnsentEntries(sessionId) ? "unsent_checkpoints" : null;
+    // An empty queue is no proof of upload: a capture can fail before it is ever enqueued.
+    return this.deps.hasUnsentEntries(sessionId) || !hasLatestMessage(reference, agent)
+      ? "unsent_checkpoints"
+      : null;
   }
 
   private async notify(

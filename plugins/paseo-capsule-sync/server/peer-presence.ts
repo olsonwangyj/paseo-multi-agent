@@ -46,6 +46,12 @@ function isCleanlyOffline(host: HostSummary): boolean {
   return host.status === "offline" && (!host.error || host.error.code === "host_offline");
 }
 
+/** Server IDs are published in manifests, which reject anything outside 1 to 256 characters. */
+function normalizeServerId(serverId: string | null | undefined): string | null {
+  const id = serverId?.trim() ?? "";
+  return id.length >= 1 && id.length <= 256 ? id : null;
+}
+
 function sameLabel(a: string | null, b: string): boolean {
   return a !== null && a.trim().toLowerCase() === b.trim().toLowerCase();
 }
@@ -132,11 +138,11 @@ export class PeerPresenceMonitor {
   private applyDirectory(directory: HostDirectory): void {
     if (this.disposed) return;
     this.directoryKnown = true;
-    this.selfServerId = directory.self.serverId || null;
+    this.selfServerId = normalizeServerId(directory.self.serverId);
     const present = new Set<string>();
     for (const summary of directory.hosts) {
       present.add(summary.registrationId);
-      this.applyHost(summary);
+      this.applyHost({ ...summary, serverId: normalizeServerId(summary.serverId) });
     }
     for (const [id, host] of this.hosts) {
       if (present.has(id)) continue;

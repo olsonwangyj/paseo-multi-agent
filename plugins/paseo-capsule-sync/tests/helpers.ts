@@ -124,6 +124,8 @@ export class FakeDaemon {
   pageSize = 2;
   /** Runs before create registers an agent; may throw to simulate a failure. */
   onCreate: ((phase: "before" | "after") => void) | null = null;
+  /** Makes timeline reads fail, as during a daemon reconnect. */
+  timelineFails = false;
   onArchive: ((agent: FakeAgent) => void) | null = null;
   createCount = 0;
   private readonly observers = new Set<{ update(message: unknown): void }>();
@@ -375,7 +377,10 @@ export class FakeDaemon {
               if (wasOpen) this.close(agent);
             },
             timeline: {
-              refetch: async () => ({ entries: structuredClone(get().timeline) }),
+              refetch: async () => {
+                if (this.timelineFails) throw new Error("Timeline unavailable");
+                return { entries: structuredClone(get().timeline) };
+              },
               append: async () => ({ seq: 1, epoch: "e" }),
             },
           };

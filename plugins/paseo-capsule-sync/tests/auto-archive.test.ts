@@ -53,7 +53,12 @@ describe("Auto-archive guards", () => {
       turnActive: false,
       lastTurnEndedAtMs: NOW - 30_000,
     };
-    reference = { rev: sha256Hex("old"), code: null, restoredCopy: false };
+    reference = {
+      rev: sha256Hex("old"),
+      capturedAt: secondsAgo(30),
+      code: null,
+      restoredCopy: false,
+    };
     sent = [];
     closeHooks = [];
     daemon = new FakeDaemon("srv");
@@ -124,6 +129,21 @@ describe("Auto-archive guards", () => {
     ],
     ["the last turn ended 29 s ago", "not_quiescent", () => (state.lastTurnEndedAtMs = NOW - 29_000)],
     ["a checkpoint is not uploaded", "unsent_checkpoints", () => (state.unsent = true)],
+    [
+      "its last message is newer than the last upload",
+      "unsent_checkpoints",
+      () => (reference.capturedAt = new Date(NOW - 30_001).toISOString()),
+    ],
+    [
+      "the upload time is unreadable",
+      "unsent_checkpoints",
+      () => (reference.capturedAt = "not a time"),
+    ],
+    [
+      "a restored copy got a message nobody observed",
+      "unsent_checkpoints",
+      () => (reference.restoredCopy = true),
+    ],
   ];
   for (const [when, reason, arrange] of blockers) {
     it(`keeps the agent when ${when}`, async () => {
@@ -132,6 +152,17 @@ describe("Auto-archive guards", () => {
       assert.equal(archiver.isRetiring(old.id), false);
     });
   }
+
+  it("archives agents without any message, whatever the upload time", async () => {
+    old.lastUserMessageAt = null;
+    reference.capturedAt = secondsAgo(3_600);
+    assert.equal(await retire(), "archived");
+  });
+
+  it("keeps the agent when its last message time is unreadable", async () => {
+    old.lastUserMessageAt = "not a time";
+    assert.notEqual(await retire(), "archived");
+  });
 
   it("finds unarchived children on later pages and ignores archived ones", async () => {
     for (let i = 0; i < 4; i += 1) daemon.addAgent({ cwd: root });

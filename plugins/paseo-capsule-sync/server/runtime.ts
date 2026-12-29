@@ -122,6 +122,8 @@ interface TrackedAgentState {
   awaitingFirstTurn: boolean;
   /** Set once another local agent continues this session; this agent's state is then stale. */
   supersededBy: string | null;
+  /** Grows with every open and turn, so a finishing close can tell that the agent is back. */
+  openEpoch: number;
   closed: boolean;
   archived: boolean;
   unsavedMetadata: AgentMetadataPatch;
@@ -458,6 +460,7 @@ export class CapsuleSyncRuntime {
         inheritedRetryAtMs: 0,
         awaitingFirstTurn: lineage.awaitingFirstTurn,
         supersededBy: lineage.supersededBy,
+        openEpoch: 0,
         closed: false,
         archived: false,
         unsavedMetadata: lineage.sessionId ? {} : { [META_SESSION_ID]: sessionId },
@@ -559,6 +562,7 @@ export class CapsuleSyncRuntime {
     if (!this.isLive() || !isForegroundAgent(agent)) return;
     const tracked = this.getOrTrackAgent(agent, paseo);
     this.acceptUserTurn(tracked);
+    tracked.openEpoch += 1;
     tracked.activeTurnId = turnId ?? `turn-${this.now()}`;
     tracked.unchangedActiveTicks = 0;
     this.scheduler.startActiveTurn(agent.id, agent.cwd);
@@ -593,10 +597,11 @@ export class CapsuleSyncRuntime {
 
     const known = this.agents.get(agent.id);
     if (!this.isLive() || retiring) {
-      if (known) this.finishClose(known);
+      if (known) this.finishClose(known, known.openEpoch);
       return;
     }
     const tracked = known ?? this.getOrTrackAgent(agent, paseo);
+    const epoch = tracked.openEpoch;
     const wasActive = tracked.activeTurnId !== null;
     tracked.activeTurnId = null;
     if (wasActive) tracked.lastTurnEndedAtMs = this.now();
@@ -604,12 +609,14 @@ export class CapsuleSyncRuntime {
       state: wasActive ? "interrupted" : "closed",
       interrupted: wasActive,
       passive: !wasActive,
-    }).finally(() => this.finishClose(tracked));
+    }).finally(() => this.finishClose(tracked, epoch));
   }
 
-  private finishClose(tracked: TrackedAgentState): void {
-    // The user may have reopened the agent while its closing capture ran.
-    if (tracked.activeTurnId !== null) return;
+  private finishClose(tracked: TrackedAgentState, epoch: number): void {
+    // The user may have reopened the agent while its closing capture ran, and even a whole turn
+    // may have come and gone since.
+    if (tracked.openEpoch !== epoch) return;
+    tracked.activeTurnId = null;
     tracked.closed = true;
     tracked.cachedCapsule = null;
     tracked.inherited = null;
@@ -632,6 +639,8 @@ export class CapsuleSyncRuntime {
   async prepareAgentOpen(
     request: PluginSessionOpenRequest,
   ): Promise<PluginSessionOpenRequest | undefined> {
+    const known = this.agents.get(request.agentId);
+    if (known && request.purpose === "interactive") known.openEpoch += 1;
     try {
       return (
         this.intentStore.prepareAgentOpen(request) ?? (await this.rebuildStandbyContext(request))
@@ -1332,12 +1341,16 @@ export class CapsuleSyncRuntime {
       ref = lineage.contextRef;
     } else {
       const head = this.queue.getAcknowledgedHead(this.settings.hostId, sessionId);
-      if (!head) return null;
+      // A head no newer than the revision this agent was restored from predates the agent, so
+      // the turns it has taken since were never uploaded.
+      if (!head || head.generation <= (lineage.parentHead?.generation ?? 0)) return null;
       ref = { sessionId, rev: head.rev, sourceHost: this.settings.hostId, mode: "full" };
     }
     const capsule = await this.loadContextCapsule(ref);
+    if (!Number.isFinite(Date.parse(capsule.capturedAt))) return null;
     return {
       rev: ref.rev,
+      capturedAt: capsule.capturedAt,
       code: ref.mode === "conversation-only" ? null : capsule.code,
       restoredCopy,
     };

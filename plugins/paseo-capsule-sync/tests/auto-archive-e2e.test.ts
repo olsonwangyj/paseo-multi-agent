@@ -1,14 +1,25 @@
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { createClones, sessionOf, settle, TestCluster, waitFor } from "./helpers";
+import {
+  createClones,
+  sessionOf,
+  settle,
+  TestCluster,
+  waitFor,
+  type FakeAgent,
+} from "./helpers";
 
 /** A works, B continues, and A is ready to take the session back. */
-async function handToB() {
+async function handToB(options: { chatOnly?: boolean; unreadTurn?: boolean } = {}) {
   const cluster = await TestCluster.create("a", "b");
   const clock = { skewMs: 0 };
-  const [repoA, repoB] = await createClones(cluster.root, "repo-a", "repo-b");
+  const plain = join(cluster.root, "plain-dir");
+  if (options.chatOnly) await mkdir(plain);
+  const [repoA, repoB] = options.chatOnly
+    ? [plain, plain]
+    : await createClones(cluster.root, "repo-a", "repo-b");
   const a = cluster.start("a", {
     archiveQuiescenceMs: 30_000,
     now: () => Date.now() + clock.skewMs,
@@ -21,16 +32,41 @@ async function handToB() {
   a.daemon.turn(old, "Start on a", "ok");
   await waitFor(() => Boolean(old.metadata["capsuleSync.sessionId"]), "session metadata");
   const session = sessionOf(old);
-  const first = await cluster.published("a", session, 1, "completed");
+  let first = await cluster.published("a", session, 1, "completed");
+  if (options.unreadTurn) {
+    // An idle close drops the cached conversation, so the next capture has nothing to fall back on.
+    a.daemon.close(old);
+    first = await cluster.published("a", session, first.generation, "closed");
+    await settle(50);
+    a.daemon.timelineFails = true;
+    a.daemon.turn(old, "Not in the capsule", "ok");
+    first = await cluster.published("a", session, first.generation + 1, "completed");
+    a.daemon.timelineFails = false;
+  }
   const { agent: onB } = await cluster.resume(b, "a", session);
   b.daemon.turn(onB, "Continue on b", "ok");
   await cluster.published("b", session, first.generation + 1, "completed");
   return { cluster, clock, a, b, old, onB, session, first };
 }
 
-function scenario(name: string, run: (ctx: Awaited<ReturnType<typeof handToB>>) => Promise<void>) {
+type Ctx = Awaited<ReturnType<typeof handToB>>;
+
+/** One more real turn on host A whose capture fails before anything reaches the queue. */
+async function turnWithoutCapture({ cluster, a }: Ctx, agent: FakeAgent) {
+  a.runtime.updateSettings(cluster.settings("a", { agePublicKey: "" }));
+  a.daemon.turn(agent, "Never uploaded", "ok");
+  await settle();
+  a.runtime.updateSettings(cluster.settings("a"));
+  assert.equal((await a.runtime.getStatus()).queueDepth, 0);
+}
+
+function scenario(
+  name: string,
+  run: (ctx: Ctx) => Promise<void>,
+  options?: Parameters<typeof handToB>[0],
+) {
   it(name, async () => {
-    const ctx = await handToB();
+    const ctx = await handToB(options);
     try {
       await run(ctx);
     } finally {
@@ -99,5 +135,66 @@ describe("Auto-archive after a local takeover", { concurrency: 3 }, () => {
       await cluster.resume(a, "b", session);
       await waitFor(() => standby.agent.archivedAt !== null, "the unused standby copy's archive");
     },
+  );
+
+  // Without code there is no working tree to compare, so only the conversation guards can object.
+  scenario(
+    "archives a fully uploaded chat-only agent",
+    async ({ cluster, clock, a, old, session }) => {
+      clock.skewMs = 30_001;
+      await cluster.resume(a, "b", session);
+      await waitFor(() => old.archivedAt !== null, "the old agent to be archived");
+    },
+    { chatOnly: true },
+  );
+
+  scenario(
+    "keeps a chat-only agent whose latest turn was never captured",
+    async (ctx) => {
+      const { cluster, clock, a, old, session, first } = ctx;
+      await turnWithoutCapture(ctx, old);
+      assert.equal((await cluster.head("a", session))?.rev, first.rev);
+      clock.skewMs = 30_001;
+      await cluster.resume(a, "b", session);
+      await settle(1_000);
+      assert.deepEqual(a.daemon.archiveCalls, []);
+    },
+    { chatOnly: true },
+  );
+
+  scenario(
+    "keeps a chat-only agent whose timeline could not be read for its last upload",
+    async ({ cluster, clock, a, session }) => {
+      clock.skewMs = 30_001;
+      await cluster.resume(a, "b", session);
+      await settle(1_000);
+      assert.deepEqual(a.daemon.archiveCalls, []);
+    },
+    { chatOnly: true, unreadTurn: true },
+  );
+
+  scenario(
+    "keeps a restored agent when this host's only upload predates it",
+    async (ctx) => {
+      const { cluster, clock, a, b, onB, old, session, first } = ctx;
+      old.requiresAttention = true; // Keeps the original agent out of this scenario.
+      const { agent: old2, head } = await cluster.resume(a, "b", session);
+      await turnWithoutCapture(ctx, old2);
+      await waitFor(
+        () => !("capsuleSync.awaitingFirstTurn" in old2.metadata),
+        "the first-turn flag to clear",
+      );
+      // Leaves the stale generation as the only sign that the turn is missing.
+      old2.lastUserMessageAt = null;
+      assert.equal((await cluster.head("a", session))?.rev, first.rev);
+
+      b.daemon.turn(onB, "More on b", "ok");
+      await cluster.published("b", session, head.generation + 1, "completed");
+      clock.skewMs = 30_001;
+      await cluster.resume(a, "b", session);
+      await settle(1_000);
+      assert.deepEqual(a.daemon.archiveCalls, []);
+    },
+    { chatOnly: true },
   );
 });

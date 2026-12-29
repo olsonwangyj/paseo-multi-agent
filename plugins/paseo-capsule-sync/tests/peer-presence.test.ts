@@ -118,6 +118,22 @@ describe("PeerPresenceMonitor", () => {
     assert.equal(verdict({ state: "closed" }), "online");
   });
 
+  it("trims server IDs and ignores ones a manifest could not carry", async () => {
+    for (const [raw, expected] of [
+      ["  srv-self  ", "srv-self"],
+      ["s".repeat(256), "s".repeat(256)],
+      ["s".repeat(257), null],
+      ["   ", null],
+    ] as const) {
+      const other = new FakeDaemon(raw);
+      other.setHost(" srv-peer ", "Laptop", "online");
+      monitor.dispose();
+      monitor = new PeerPresenceMonitor({ onPeerGone: () => {}, monotonicNow: () => clock });
+      assert.equal(await monitor.getSelfServerId(other.api), expected);
+      assert.equal(verdict({ sourceHost: "renamed" }), "online", "peer IDs are trimmed too");
+    }
+  });
+
   it("reuses one subscription and releases it exactly once", async () => {
     daemon.setHost("srv-peer", "Laptop", "online");
     monitor.attach(daemon.api);
