@@ -7,10 +7,15 @@ import type {
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
 import { CapsuleSyncError, type CapsuleErrorPayload, toErrorPayload } from "../shared/errors";
-import type { CapsuleHostHead, CapsuleSummaryItem, ResumeMode } from "../shared/rpc";
+import type {
+  CapsuleHostHead,
+  CapsuleSummaryItem,
+  ResumeMode,
+  SecretName,
+  SecretsReadiness,
+} from "../shared/rpc";
 import {
   parseManifestStorageKey,
-  uuidSchema,
   type CapsuleManifest,
   type CapsuleState,
   type ConversationCapsule,
@@ -23,15 +28,37 @@ import {
   validateActiveHostSettings,
   type HostSettings,
 } from "../shared/settings";
-import { AutoResumeCoordinator, type AutoResumePollResult } from "./auto-resume";
+import { SupersededAgentArchiver, type SyncedReference } from "./auto-archive";
+import {
+  AutoResumeCoordinator,
+  type AutoResumePollResult,
+  type TakeoverRequest,
+} from "./auto-resume";
 import { executeCapturePipeline } from "./capture";
 import { runGit } from "./git/exec";
+import {
+  isForegroundAgent,
+  META_AWAITING_FIRST_TURN,
+  META_PARENT_GENERATION,
+  META_PARENT_REV,
+  META_SESSION_ID,
+  META_SUPERSEDED_BY,
+  PARENT_AGENT_LABEL,
+  readAgentLineage,
+  selectParentHead,
+  type ContextRef,
+  type ParentHead,
+} from "./lineage";
+import { PeerPresenceMonitor } from "./peer-presence";
 import { RepositoryResolver } from "./repositories";
 import {
+  buildResumeContext,
   executeResumeTransaction,
   loadAndDecryptRevision,
+  RESUME_LABEL_KEY,
   ResumeIntentStore,
   type ResumeOperationResult,
+  type ResumeTransactionParams,
 } from "./resume";
 import { CaptureScheduler } from "./scheduler";
 import { AgeCipher } from "./security/age";
@@ -58,7 +85,25 @@ export interface CapsuleSyncRuntimeOptions {
   maxAutoRestoresPerPoll?: number;
   enableFsWatch?: boolean;
   allowLoopbackHttp?: boolean;
+  /** Test seams for the peer-offline grace period, archive quiet period, and fetch budget. */
+  peerOfflineGraceMs?: number;
+  archiveQuiescenceMs?: number;
+  fetchBudgetMs?: number;
+  now?: () => number;
 }
+
+const MAX_TRACKED_AGENTS = 500;
+const PEER_GONE_DEBOUNCE_MS = 1_000;
+const CONTEXT_LOAD_TIMEOUT_MS = 10_000;
+const CONTEXT_RETRY_MS = 60_000;
+const SIGNING_KEY_CACHE_MS = 60_000;
+
+type AgentMetadataPatch = Parameters<
+  ReturnType<PaseoApi["agents"]["ref"]>["setMetadata"]
+>[0];
+type AgentSnapshot = NonNullable<
+  Awaited<ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>>
+>["agent"];
 
 interface TrackedAgentState {
   sessionId: UUID;
@@ -66,12 +111,49 @@ interface TrackedAgentState {
   cwd: string;
   title: string | null;
   activeTurnId: string | null;
-  parentRev: Digest | null;
-  generation: number;
+  lastTurnEndedAtMs: number | null;
+  /** Revision this agent's captures descend from unless this host already has a newer one. */
+  parentHead: ParentHead | null;
+  /** Revision the agent was restored from, and its capsule once loaded. */
+  contextRef: ContextRef | null;
+  inherited: ConversationCapsule | null;
+  inheritedRetryAtMs: number;
+  /** A restored agent holds nothing new until the user speaks, so it is never captured before. */
+  awaitingFirstTurn: boolean;
+  /** Set once another local agent continues this session; this agent's state is then stale. */
+  supersededBy: string | null;
+  /** Grows with every open and turn, so a finishing close can tell that the agent is back. */
+  openEpoch: number;
+  closed: boolean;
+  archived: boolean;
+  unsavedMetadata: AgentMetadataPatch;
+  savingMetadata: boolean;
   cachedCapsule: ConversationCapsule | null;
   lastManifest: CapsuleManifest | null;
   unchangedActiveTicks: number;
-  paseo?: PaseoApi;
+  paseo: PaseoApi;
+}
+
+interface CaptureOptions {
+  state: CapsuleState;
+  interrupted: boolean;
+  /** Not caused by a user turn: must never compete with work done elsewhere. */
+  passive?: boolean;
+  force?: boolean;
+  activeInterval?: boolean;
+}
+
+function toHookAgent(snapshot: AgentSnapshot): PluginHookAgent {
+  return {
+    id: snapshot.id,
+    workspaceId: snapshot.workspaceId ?? null,
+    parentAgentId: snapshot.labels?.[PARENT_AGENT_LABEL] ?? null,
+    provider: snapshot.provider,
+    cwd: snapshot.cwd,
+    title: snapshot.title ?? null,
+    background: Boolean(snapshot.background),
+    metadata: (snapshot.metadata ?? {}) as PluginHookAgent["metadata"],
+  };
 }
 
 export class CapsuleSyncRuntime {
@@ -88,6 +170,10 @@ export class CapsuleSyncRuntime {
   private readonly intentStore: ResumeIntentStore;
   private readonly scheduler: CaptureScheduler;
   private readonly autoResume: AutoResumeCoordinator;
+  private readonly presence: PeerPresenceMonitor;
+  private readonly archiver: SupersededAgentArchiver;
+  private readonly fetchBudgetMs?: number;
+  private readonly now: () => number;
   private readonly startupPollDelayMs: number;
   private readonly agents = new Map<string, TrackedAgentState>();
   private readonly abortController = new AbortController();
@@ -96,7 +182,9 @@ export class CapsuleSyncRuntime {
   private drainTimer: ReturnType<typeof setInterval> | null = null;
   private startupPollTimer: ReturnType<typeof setTimeout> | null = null;
   private peerPollTimer: ReturnType<typeof setInterval> | null = null;
+  private peerGoneTimer: ReturnType<typeof setTimeout> | null = null;
   private lastRuntimeError: CapsuleErrorPayload | null = null;
+  private signingKey: { publicKey: string; expiresAtMs: number } | null = null;
 
   constructor(options: CapsuleSyncRuntimeOptions = {}) {
     this.settings = options.initialSettings ?? DEFAULT_HOST_SETTINGS;
@@ -107,6 +195,8 @@ export class CapsuleSyncRuntime {
     this.allowLoopbackHttp = options.allowLoopbackHttp ?? false;
     this.paseo = options.paseo;
     this.startupPollDelayMs = options.startupPollDelayMs ?? 2_000;
+    this.fetchBudgetMs = options.fetchBudgetMs;
+    this.now = options.now ?? (() => Date.now());
 
     this.breaker = new BillingCircuitBreaker({
       maxDailyPuts: this.settings.maxDailyPuts,
@@ -126,10 +216,45 @@ export class CapsuleSyncRuntime {
       debounceMs: this.settings.debounceSec * 1000,
       enableFsWatch: options.enableFsWatch ?? true,
       onTrigger: async (agentId, reason) => {
-        await this.captureTrackedAgent(agentId, "active", false, {
-          triggerReason: reason,
+        await this.captureTrackedAgent(agentId, {
+          state: "active",
+          interrupted: false,
+          passive: !this.agents.get(agentId)?.activeTurnId,
+          activeInterval: reason === "active-interval",
         });
       },
+    });
+    this.presence = new PeerPresenceMonitor({
+      graceMs: options.peerOfflineGraceMs,
+      onPeerGone: () => this.schedulePeerGonePoll(),
+    });
+    this.archiver = new SupersededAgentArchiver({
+      notifications: options.notifications,
+      signal: this.abortController.signal,
+      hasUnsentEntries: (sessionId) => this.queue.hasUnsentEntries(sessionId),
+      isSuperseded: (agentId, sessionId) => {
+        const tracked = this.agents.get(agentId);
+        return Boolean(tracked?.supersededBy) && tracked?.sessionId === sessionId;
+      },
+      getActivity: (agentId) => {
+        const tracked = this.agents.get(agentId);
+        return {
+          turnActive: Boolean(tracked?.activeTurnId),
+          lastTurnEndedAtMs: tracked?.lastTurnEndedAtMs ?? null,
+        };
+      },
+      loadSyncedReference: (sessionId, agent) =>
+        this.loadSyncedReference(sessionId, agent.id, agent.metadata),
+      isStrictDescendant: (ancestorRev, descendant) =>
+        this.isStrictDescendant(ancestorRev, descendant),
+      captureSettings: () => ({
+        captureUntracked: this.settings.captureUntracked,
+        maxBlobBytes: this.settings.maxBlobBytes,
+      }),
+      withWorktreeLock: (cwd, fn) => this.scheduler.withWorktreeLock(cwd, fn),
+      startedAtMs: this.now(),
+      now: this.now,
+      quiescenceMs: options.archiveQuiescenceMs,
     });
     this.autoResume = new AutoResumeCoordinator({
       getSettings: () => this.settings,
@@ -137,14 +262,19 @@ export class CapsuleSyncRuntime {
       getSecretStore: () => this.secretStore,
       ageCipher: this.ageCipher,
       repoResolver: this.repoResolver,
-      intentStore: this.intentStore,
+      takeOver: (request) => this.takeOver(request),
+      refreshPeers: (paseo) => this.presence.refresh(paseo),
+      evaluatePeer: (head) => this.presence.evaluate(head, this.now()),
+      isSessionBusy: (sessionId) => this.isSessionBusy(sessionId),
       createStore: () => this.createStore(),
-      listCapsules: (input) => this.listCapsules(input),
+      listCapsules: (input) => this.listWithServerIds(input),
       notifications: options.notifications,
       getPaseo: () => this.paseo,
       signal: this.abortController.signal,
       statePath: options.autoResumeStatePath,
       maxRestoresPerPoll: options.maxAutoRestoresPerPoll,
+      fetchBudgetMs: options.fetchBudgetMs,
+      now: this.now,
     });
   }
 
@@ -160,6 +290,7 @@ export class CapsuleSyncRuntime {
     if (!paseo) return;
     const wasUnset = !this.paseo;
     this.paseo = paseo;
+    if (this.settings.enabled) this.presence.attach(paseo);
     if (
       wasUnset &&
       this.backgroundStarted &&
@@ -172,6 +303,15 @@ export class CapsuleSyncRuntime {
 
   async pollPeerCapsules(paseoOverride?: PaseoApi): Promise<AutoResumePollResult> {
     return this.autoResume.poll(paseoOverride);
+  }
+
+  /** Several peers can disappear together, for example when this host changes networks. */
+  private schedulePeerGonePoll(): void {
+    if (this.peerGoneTimer || this.abortController.signal.aborted) return;
+    this.peerGoneTimer = setTimeout(() => {
+      this.peerGoneTimer = null;
+      if (this.settings.enabled) void this.autoResume.pollFresh().catch(() => {});
+    }, PEER_GONE_DEBOUNCE_MS);
   }
 
   private schedulePeerPolling(): void {
@@ -244,6 +384,8 @@ export class CapsuleSyncRuntime {
       }
       this.autoResume.onHostChanged(next.hostId);
     }
+    this.signingKey = null;
+    if (next.enabled && this.paseo) this.presence.attach(this.paseo);
     this.breaker.setMaxDailyPuts(next.maxDailyPuts);
     this.queue.updateLimits(next.maxQueueBytes, next.maxBlobBytes);
     this.scheduler.updateIntervals(next.activeIntervalSec * 1000, next.debounceSec * 1000);
@@ -300,54 +442,131 @@ export class CapsuleSyncRuntime {
   private getOrTrackAgent(agent: PluginHookAgent, paseo: PaseoApi): TrackedAgentState {
     let tracked = this.agents.get(agent.id);
     if (!tracked) {
-      const metaSession = agent.metadata?.["capsuleSync.sessionId"];
-      const parsedSession = uuidSchema.safeParse(metaSession);
-      const sessionId = parsedSession.success ? parsedSession.data : (randomUUID() as UUID);
-
-      const metaParentRev =
-        typeof agent.metadata?.["capsuleSync.parentRev"] === "string"
-          ? agent.metadata["capsuleSync.parentRev"]
-          : null;
-      const metaParentGen =
-        typeof agent.metadata?.["capsuleSync.parentGeneration"] === "number"
-          ? agent.metadata["capsuleSync.parentGeneration"]
-          : 0;
-
-      const localHead = this.queue.getStableParentHead(this.settings.hostId, sessionId);
-      const queuedManifest = this.queue.getLatestQueuedManifest(this.settings.hostId, sessionId);
+      const lineage = readAgentLineage(agent.metadata);
+      const sessionId = lineage.sessionId ?? (randomUUID() as UUID);
       tracked = {
         sessionId,
         agentId: agent.id,
         cwd: agent.cwd,
         title: agent.title,
         activeTurnId: null,
-        parentRev: localHead?.rev ?? metaParentRev,
-        generation: localHead ? localHead.generation : metaParentGen,
+        lastTurnEndedAtMs: null,
+        parentHead: selectParentHead(
+          this.queue.getStableParentHead(this.settings.hostId, sessionId),
+          lineage.parentHead,
+        ),
+        contextRef: lineage.contextRef,
+        inherited: null,
+        inheritedRetryAtMs: 0,
+        awaitingFirstTurn: lineage.awaitingFirstTurn,
+        supersededBy: lineage.supersededBy,
+        openEpoch: 0,
+        closed: false,
+        archived: false,
+        unsavedMetadata: lineage.sessionId ? {} : { [META_SESSION_ID]: sessionId },
+        savingMetadata: false,
         cachedCapsule: null,
-        lastManifest: queuedManifest,
+        lastManifest: this.queue.getLatestQueuedManifest(this.settings.hostId, sessionId),
         unchangedActiveTicks: 0,
         paseo,
       };
       this.agents.set(agent.id, tracked);
+      this.evictClosedAgents();
     } else {
       tracked.cwd = agent.cwd;
       tracked.title = agent.title;
       tracked.paseo = paseo;
     }
+    this.saveMetadata(tracked);
     return tracked;
   }
 
-  onTurnBefore(agent: PluginHookAgent, turnId: string | null, paseo: PaseoApi): void {
-    if (this.abortController.signal.aborted || agent.background || !this.settings.enabled) return;
-    const tracked = this.getOrTrackAgent(agent, paseo);
-    tracked.activeTurnId = turnId ?? `turn-${Date.now()}`;
-    tracked.unchangedActiveTicks = 0;
-    this.scheduler.startActiveTurn(agent.id, agent.cwd);
-    void this.captureTrackedAgent(agent.id, "active", false, { triggerReason: "turn-before" }).catch(
+  /** Closed agents stay mapped so a reopen keeps its session; only the oldest are let go. */
+  private evictClosedAgents(): void {
+    if (this.agents.size <= MAX_TRACKED_AGENTS) return;
+    for (const [agentId, tracked] of this.agents) {
+      if (!tracked.closed) continue;
+      this.agents.delete(agentId);
+      if (this.agents.size <= MAX_TRACKED_AGENTS) return;
+    }
+  }
+
+  /** Writes pending metadata in the background; what fails is retried at the agent's next hook. */
+  private saveMetadata(tracked: TrackedAgentState, patch: AgentMetadataPatch = {}): void {
+    Object.assign(tracked.unsavedMetadata, patch);
+    if (tracked.savingMetadata) return;
+    tracked.savingMetadata = true;
+    void (async () => {
+      try {
+        while (Object.keys(tracked.unsavedMetadata).length > 0) {
+          const sent = { ...tracked.unsavedMetadata };
+          await tracked.paseo.agents.ref(tracked.agentId).setMetadata(sent);
+          for (const [key, value] of Object.entries(sent)) {
+            if (tracked.unsavedMetadata[key] === value) delete tracked.unsavedMetadata[key];
+          }
+        }
+      } catch {
+        // Still in unsavedMetadata.
+      } finally {
+        // Cleared in the same tick as the last emptiness check, so no later patch is missed.
+        tracked.savingMetadata = false;
+      }
+    })();
+  }
+
+  private isSessionBusy(sessionId: UUID): boolean {
+    return [...this.agents.values()].some(
+      (tracked) => tracked.sessionId === sessionId && tracked.activeTurnId !== null,
+    );
+  }
+
+  /**
+   * Gives a superseded agent its own session before it records new work. Its history no longer
+   * matches the session's head, so parenting onto that head would pass stale content off as newer.
+   */
+  private forkSuperseded(tracked: TrackedAgentState): void {
+    tracked.sessionId = randomUUID() as UUID;
+    tracked.parentHead = null;
+    tracked.supersededBy = null;
+    tracked.cachedCapsule = null;
+    tracked.lastManifest = null;
+    this.archiver.release(tracked.agentId);
+    this.saveMetadata(tracked, {
+      [META_SESSION_ID]: tracked.sessionId,
+      [META_PARENT_REV]: null,
+      [META_PARENT_GENERATION]: null,
+      [META_SUPERSEDED_BY]: null,
+    });
+  }
+
+  private acceptUserTurn(tracked: TrackedAgentState): void {
+    if (tracked.supersededBy) this.forkSuperseded(tracked);
+    if (tracked.awaitingFirstTurn) {
+      tracked.awaitingFirstTurn = false;
+      this.saveMetadata(tracked, { [META_AWAITING_FIRST_TURN]: null });
+    }
+    tracked.closed = false;
+    tracked.archived = false;
+  }
+
+  private captureInBackground(agentId: string, options: CaptureOptions): Promise<void> {
+    return this.captureTrackedAgent(agentId, options).then(
+      () => {},
       (err) => {
         this.lastRuntimeError = toErrorPayload(err);
       },
     );
+  }
+
+  onTurnBefore(agent: PluginHookAgent, turnId: string | null, paseo: PaseoApi): void {
+    if (!this.isLive() || !isForegroundAgent(agent)) return;
+    const tracked = this.getOrTrackAgent(agent, paseo);
+    this.acceptUserTurn(tracked);
+    tracked.openEpoch += 1;
+    tracked.activeTurnId = turnId ?? `turn-${this.now()}`;
+    tracked.unchangedActiveTicks = 0;
+    this.scheduler.startActiveTurn(agent.id, agent.cwd);
+    void this.captureInBackground(agent.id, { state: "active", interrupted: false });
   }
 
   onTurnAfter(
@@ -356,55 +575,190 @@ export class CapsuleSyncRuntime {
     outcome: PluginTurnOutcome,
     paseo: PaseoApi,
   ): void {
-    if (this.abortController.signal.aborted || agent.background || !this.settings.enabled) return;
+    if (!this.isLive() || !isForegroundAgent(agent)) return;
     const tracked = this.getOrTrackAgent(agent, paseo);
+    // Also covers a turn that was superseded midway, or began before the plugin loaded.
+    this.acceptUserTurn(tracked);
     tracked.activeTurnId = null;
+    tracked.lastTurnEndedAtMs = this.now();
     this.scheduler.stopActiveTurn(agent.id);
     const interrupted = outcome.kind !== "completed";
-    const state: CapsuleState = interrupted ? "interrupted" : "completed";
-    void this.captureTrackedAgent(agent.id, state, interrupted).catch((err) => {
-      this.lastRuntimeError = toErrorPayload(err);
+    void this.captureInBackground(agent.id, {
+      state: interrupted ? "interrupted" : "completed",
+      interrupted,
     });
   }
 
   onAgentClose(agent: PluginHookAgent, paseo: PaseoApi): void {
-    if (agent.background) return;
-    const tracked = this.agents.get(agent.id);
+    if (!isForegroundAgent(agent)) return;
     this.scheduler.closeSession(agent.id);
-    if (this.abortController.signal.aborted || !this.settings.enabled) {
-      this.agents.delete(agent.id);
+    const retiring = this.archiver.isRetiring(agent.id);
+    this.archiver.release(agent.id);
+
+    const known = this.agents.get(agent.id);
+    if (!this.isLive() || retiring) {
+      if (known) this.finishClose(known, known.openEpoch);
       return;
     }
-    const target = tracked ?? this.getOrTrackAgent(agent, paseo);
-    const wasActive = target.activeTurnId !== null;
-    target.activeTurnId = null;
-    void this.captureTrackedAgent(agent.id, wasActive ? "interrupted" : "closed", wasActive)
-      .catch((err) => {
-        this.lastRuntimeError = toErrorPayload(err);
-      })
-      .finally(() => {
-        this.agents.delete(agent.id);
-      });
+    const tracked = known ?? this.getOrTrackAgent(agent, paseo);
+    const epoch = tracked.openEpoch;
+    const wasActive = tracked.activeTurnId !== null;
+    tracked.activeTurnId = null;
+    if (wasActive) tracked.lastTurnEndedAtMs = this.now();
+    void this.captureInBackground(agent.id, {
+      state: wasActive ? "interrupted" : "closed",
+      interrupted: wasActive,
+      passive: !wasActive,
+    }).finally(() => this.finishClose(tracked, epoch));
   }
 
-  prepareAgentOpen(request: PluginSessionOpenRequest): PluginSessionOpenRequest | undefined {
-    return this.intentStore.prepareAgentOpen(request);
+  private finishClose(tracked: TrackedAgentState, epoch: number): void {
+    // The user may have reopened the agent while its closing capture ran, and even a whole turn
+    // may have come and gone since.
+    if (tracked.openEpoch !== epoch) return;
+    tracked.activeTurnId = null;
+    tracked.closed = true;
+    tracked.cachedCapsule = null;
+    tracked.inherited = null;
+    if (tracked.archived) this.agents.delete(tracked.agentId);
+  }
+
+  /** The daemon emits this before it closes a live runtime, so the mapping may still be needed. */
+  onAgentArchive(agent: PluginHookAgent): void {
+    const tracked = this.agents.get(agent.id);
+    if (!tracked) return;
+    tracked.archived = true;
+    if (tracked.closed) this.agents.delete(agent.id);
+  }
+
+  private isLive(): boolean {
+    return !this.abortController.signal.aborted && this.settings.enabled;
+  }
+
+  /** Never throws: a failing `agent.open.before` hook would keep the agent from opening. */
+  async prepareAgentOpen(
+    request: PluginSessionOpenRequest,
+  ): Promise<PluginSessionOpenRequest | undefined> {
+    const known = this.agents.get(request.agentId);
+    if (known && request.purpose === "interactive") known.openEpoch += 1;
+    try {
+      return (
+        this.intentStore.prepareAgentOpen(request) ?? (await this.rebuildStandbyContext(request))
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * An appended system prompt lasts for one open only. A restored agent that was closed before
+   * its first turn therefore needs its handoff context again when it reopens.
+   */
+  private async rebuildStandbyContext(
+    request: PluginSessionOpenRequest,
+  ): Promise<PluginSessionOpenRequest | undefined> {
+    if (
+      request.background ||
+      request.purpose !== "interactive" ||
+      !request.capabilities.appendSystemPrompt ||
+      request.labels?.[PARENT_AGENT_LABEL]
+    ) {
+      return undefined;
+    }
+    // An intent that is still pending was refused above, for example for a different directory.
+    const intentId = request.labels?.[RESUME_LABEL_KEY];
+    if (intentId && this.intentStore.get(intentId)) return undefined;
+
+    const lineage = readAgentLineage(request.metadata);
+    const awaiting =
+      this.agents.get(request.agentId)?.awaitingFirstTurn ?? lineage.awaitingFirstTurn;
+    const ref = lineage.contextRef;
+    if (!awaiting || !ref) return undefined;
+
+    let context = this.intentStore.getRememberedContext(ref, request.cwd);
+    if (!context) {
+      if (!this.isLive()) return undefined;
+      context = buildResumeContext({
+        capsule: await this.loadContextCapsule(ref),
+        settings: this.settings,
+        cwd: request.cwd,
+        mode: ref.mode,
+      });
+      this.intentStore.rememberContext(ref, request.cwd, context);
+    }
+    return {
+      ...request,
+      appendSystemPrompt: [...(request.appendSystemPrompt ?? []), context],
+    };
+  }
+
+  private async loadContextCapsule(ref: ContextRef): Promise<ConversationCapsule> {
+    const cached = this.intentStore.getRememberedCapsule(ref.rev);
+    if (cached) return cached;
+
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const { signal } = this.abortController;
+    signal.addEventListener("abort", abort, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { capsule } = await Promise.race([
+        loadAndDecryptRevision({
+          store: this.createStore(),
+          secretStore: this.secretStore,
+          ageCipher: this.ageCipher,
+          settings: this.settings,
+          sessionId: ref.sessionId,
+          rev: ref.rev,
+          sourceHost: ref.sourceHost,
+          signal: controller.signal,
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            abort();
+            reject(
+              new CapsuleSyncError("STORAGE_UNAVAILABLE", "Loading the restored capsule timed out."),
+            );
+          }, CONTEXT_LOAD_TIMEOUT_MS);
+        }),
+      ]);
+      this.intentStore.rememberCapsule(ref.rev, capsule);
+      return capsule;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  /** Loads the restored-from capsule once so `A -> B -> C` handoffs keep A's context. */
+  private async loadInheritedCapsule(tracked: TrackedAgentState): Promise<void> {
+    if (!tracked.contextRef || tracked.inherited || this.now() < tracked.inheritedRetryAtMs) return;
+    try {
+      tracked.inherited = await this.loadContextCapsule(tracked.contextRef);
+    } catch {
+      tracked.inheritedRetryAtMs = this.now() + CONTEXT_RETRY_MS;
+    }
+  }
+
+  private canCapture(tracked: TrackedAgentState): boolean {
+    return (
+      !tracked.awaitingFirstTurn &&
+      !tracked.supersededBy &&
+      !this.archiver.isRetiring(tracked.agentId)
+    );
   }
 
   private async captureTrackedAgent(
     agentId: string,
-    state: CapsuleState,
-    interrupted: boolean,
-    options?: { force?: boolean; triggerReason?: "active-interval" | "file-change" | "turn-before" | "manual" },
+    options: CaptureOptions,
   ): Promise<{
     sessionId: UUID;
     rev: Digest;
     codeStatus: CapsuleManifest["codeStatus"];
     queued: boolean;
   } | null> {
-    if (this.abortController.signal.aborted) return null;
     const tracked = this.agents.get(agentId);
-    if (!tracked || !this.settings.enabled) return null;
+    if (!tracked || !this.isLive() || !this.canCapture(tracked)) return null;
     if (
       validateActiveHostSettings(this.settings, { allowLoopbackHttp: this.allowLoopbackHttp })
         .length > 0
@@ -412,80 +766,92 @@ export class CapsuleSyncRuntime {
       return null;
     }
 
+    const { sessionId } = tracked;
     try {
-      return await this.scheduler.withWorktreeLock(tracked.cwd, async () => {
-        await this.queue.load();
-        const stableHead = this.queue.getStableParentHead(this.settings.hostId, tracked.sessionId);
-        const parentRev = stableHead?.rev ?? tracked.parentRev;
-        const generation = (stableHead?.generation ?? tracked.generation) + 1;
-        const previousManifest =
-          tracked.lastManifest ??
-          this.queue.getLatestQueuedManifest(this.settings.hostId, tracked.sessionId);
+      await this.queue.load();
+      // Everything slow runs under the lock, which is first come, first served: otherwise a turn's
+      // final capture could overtake its first one and be replaced by the stale "active" state.
+      return await this.queue.withSessionLock(sessionId, async () => {
+        await this.loadInheritedCapsule(tracked);
+        const sourceServerId = await this.presence.getSelfServerId(tracked.paseo);
+        return this.scheduler.withWorktreeLock(tracked.cwd, async () => {
+          // A takeover or fork may have changed what this agent is while the locks were busy.
+          if (!this.isLive() || tracked.sessionId !== sessionId || !this.canCapture(tracked)) {
+            return null;
+          }
+          const parentHead = selectParentHead(
+            this.queue.getStableParentHead(this.settings.hostId, sessionId),
+            tracked.parentHead,
+          );
+          const ownGeneration = Math.max(
+            parentHead?.generation ?? 0,
+            this.queue.getLatestLocalHead(this.settings.hostId, sessionId)?.generation ?? 0,
+          );
+          if (
+            options.passive &&
+            this.ancestry.getNewestPeerGeneration(this.settings.hostId, sessionId) > ownGeneration
+          ) {
+            // A peer already continued this session; an idle close here would fork it.
+            return null;
+          }
 
-        const outcome = await executeCapturePipeline(
-          {
-            settings: this.settings,
-            secretStore: this.secretStore,
-            ageCipher: this.ageCipher,
-            breaker: this.breaker,
-            queue: this.queue,
-          },
-          {
-            sessionId: tracked.sessionId,
-            agentId: tracked.agentId,
-            cwd: tracked.cwd,
-            agentTitle: tracked.title,
-            state,
-            activeTurnId: tracked.activeTurnId,
-            interrupted,
-            parentRev,
-            generation,
-            paseo: tracked.paseo,
-            cachedCapsule: tracked.cachedCapsule,
-            previousManifest,
-            force: Boolean(options?.force),
-            coalescePending: true,
-            signal: this.abortController.signal,
-          },
-        );
+          const outcome = await executeCapturePipeline(
+            {
+              settings: this.settings,
+              secretStore: this.secretStore,
+              ageCipher: this.ageCipher,
+              breaker: this.breaker,
+              queue: this.queue,
+            },
+            {
+              sessionId,
+              agentId: tracked.agentId,
+              cwd: tracked.cwd,
+              agentTitle: tracked.title,
+              state: options.state,
+              activeTurnId: tracked.activeTurnId,
+              interrupted: options.interrupted,
+              parentRev: parentHead?.rev ?? null,
+              generation: (parentHead?.generation ?? 0) + 1,
+              paseo: tracked.paseo,
+              cachedCapsule: tracked.cachedCapsule,
+              inheritedCapsule: tracked.inherited,
+              sourceServerId,
+              previousManifest:
+                tracked.lastManifest ??
+                this.queue.getLatestQueuedManifest(this.settings.hostId, sessionId),
+              force: Boolean(options.force),
+              coalescePending: true,
+              signal: this.abortController.signal,
+            },
+          );
 
-        tracked.cachedCapsule = outcome.capsule;
-        this.lastRuntimeError = null;
+          tracked.cachedCapsule = outcome.capsule;
+          this.lastRuntimeError = null;
 
-        if (outcome.skippedUnchanged) {
-          if (options?.triggerReason === "active-interval") {
-            tracked.unchangedActiveTicks += 1;
-            if (tracked.unchangedActiveTicks >= 8) {
-              // Stop stale active-turn timer when an agent has had no content change for ~2 minutes.
-              this.scheduler.stopActiveTurn(agentId);
+          if (outcome.skippedUnchanged) {
+            if (options.activeInterval) {
+              tracked.unchangedActiveTicks += 1;
+              if (tracked.unchangedActiveTicks >= 8) {
+                // Stop stale active-turn timer when an agent has had no content change for ~2 minutes.
+                this.scheduler.stopActiveTurn(agentId);
+              }
             }
+          } else {
+            tracked.unchangedActiveTicks = 0;
+            tracked.lastManifest = outcome.manifest;
+            tracked.parentHead = parentHead;
+            void this.tryDrainQueue().catch((err) => {
+              this.lastRuntimeError = toErrorPayload(err);
+            });
           }
           return {
-            sessionId: tracked.sessionId,
+            sessionId,
             rev: outcome.manifest.rev,
             codeStatus: outcome.codeStatus,
-            queued: false,
+            queued: outcome.queued,
           };
-        }
-
-        tracked.unchangedActiveTicks = 0;
-        tracked.lastManifest = outcome.manifest;
-        // Keep tracked.parentRev aligned with stableHead if coalescing replaced an unpublished entry,
-        // or updated after queue drain acknowledges the manifest.
-        if (stableHead) {
-          tracked.parentRev = stableHead.rev;
-          tracked.generation = stableHead.generation;
-        }
-
-        void this.tryDrainQueue().catch((err) => {
-          this.lastRuntimeError = toErrorPayload(err);
         });
-        return {
-          sessionId: tracked.sessionId,
-          rev: outcome.manifest.rev,
-          codeStatus: outcome.codeStatus,
-          queued: outcome.queued,
-        };
       });
     } catch (err) {
       this.lastRuntimeError = toErrorPayload(err);
@@ -494,63 +860,51 @@ export class CapsuleSyncRuntime {
   }
 
   async captureNow(agentId: string, paseo: PaseoApi) {
-    if (!this.settings.enabled) {
-      return {
-        scheduled: false,
-        sessionId: null,
-        rev: null,
-        codeStatus: null,
-        queued: false,
-        message: "Capsule Sync is disabled in host settings.",
-      };
-    }
+    const refuse = (message: string, sessionId: UUID | null = null) => ({
+      scheduled: false,
+      sessionId,
+      rev: null,
+      codeStatus: null,
+      queued: false,
+      message,
+    });
+    if (!this.settings.enabled) return refuse("Capsule Sync is disabled in host settings.");
 
     let tracked = this.agents.get(agentId);
     if (!tracked) {
-      const refreshed = await paseo.agents.ref(agentId).refresh();
-      const snapshot = refreshed?.agent;
-      if (!snapshot) {
-        return {
-          scheduled: false,
-          sessionId: null,
-          rev: null,
-          codeStatus: null,
-          queued: false,
-          message: "Agent not found on this host.",
-        };
+      const snapshot = (await paseo.agents.ref(agentId).refresh())?.agent;
+      if (!snapshot) return refuse("Agent not found on this host.");
+      const agent = toHookAgent(snapshot);
+      if (!isForegroundAgent(agent)) {
+        return refuse("Only top-level agents can be captured, not background or child agents.");
       }
-      tracked = this.getOrTrackAgent(
-        {
-          id: snapshot.id,
-          workspaceId: snapshot.workspaceId ?? null,
-          parentAgentId: null,
-          provider: snapshot.provider,
-          cwd: snapshot.cwd,
-          title: snapshot.title ?? null,
-          background: Boolean(snapshot.background),
-          metadata: (snapshot.metadata ?? {}) as Record<string, never>,
-        },
-        paseo,
+      await this.queue.load();
+      tracked = this.getOrTrackAgent(agent, paseo);
+    }
+    if (tracked.awaitingFirstTurn) {
+      return refuse(
+        "This restored agent has nothing new to capture until you send a message.",
+        tracked.sessionId,
+      );
+    }
+    if (tracked.supersededBy) {
+      return refuse(
+        "A newer local agent continues this session. Send a message here to start a separate one.",
+        tracked.sessionId,
       );
     }
 
-    const res = await this.captureTrackedAgent(
-      agentId,
-      tracked.activeTurnId ? "active" : "completed",
-      false,
-      { force: true, triggerReason: "manual" },
-    );
+    const res = await this.captureTrackedAgent(agentId, {
+      state: tracked.activeTurnId ? "active" : "completed",
+      interrupted: false,
+      force: true,
+    });
     if (!res) {
-      return {
-        scheduled: false,
-        sessionId: tracked.sessionId,
-        rev: null,
-        codeStatus: null,
-        queued: false,
-        message:
-          this.lastRuntimeError?.message ??
+      return refuse(
+        this.lastRuntimeError?.message.slice(0, 256) ??
           "Capture skipped (check Capsule Sync settings and secrets).",
-      };
+        tracked.sessionId,
+      );
     }
     return {
       scheduled: true,
@@ -594,6 +948,12 @@ export class CapsuleSyncRuntime {
   }
 
   async listCapsules(input: { hostFilter?: HostId; limit?: number }) {
+    const { serverIds: _internal, ...listed } = await this.listWithServerIds(input);
+    return listed;
+  }
+
+  private async listWithServerIds(input: { hostFilter?: HostId; limit?: number }) {
+    const serverIds = new Map<Digest, string>();
     await this.queue.load();
     this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
     const warnings: string[] = [];
@@ -601,7 +961,13 @@ export class CapsuleSyncRuntime {
       allowLoopbackHttp: this.allowLoopbackHttp,
     });
     if (configIssues.length > 0) {
-      return { hostId: this.settings.hostId, knownHosts: [], items: [], warnings: configIssues };
+      return {
+        hostId: this.settings.hostId,
+        knownHosts: [],
+        items: [],
+        warnings: configIssues,
+        serverIds,
+      };
     }
 
     const store = this.createStore();
@@ -675,6 +1041,7 @@ export class CapsuleSyncRuntime {
       const headsByHost: Record<HostId, CapsuleHostHead> = {};
       for (const [hostId, manifest] of hostsMap) {
         const hostClass = classification.hostResults.get(hostId);
+        if (manifest.sourceServerId) serverIds.set(manifest.rev, manifest.sourceServerId);
         headsByHost[hostId] = {
           hostId,
           rev: manifest.rev,
@@ -725,6 +1092,7 @@ export class CapsuleSyncRuntime {
       knownHosts: [...discoveredHosts].sort(),
       items: items.slice(0, limit),
       warnings,
+      serverIds,
     };
   }
 
@@ -775,12 +1143,6 @@ export class CapsuleSyncRuntime {
         ).map(({ id, label, repoId, hasBase }) => ({ id, label, repoId, hasBase }))
       : [];
 
-    if (capsule.code && repoCandidates.length === 0) {
-      warnings.push(
-        "No matching local repository detected. Configure repoRootMap in settings or resume conversation-only.",
-      );
-    }
-
     return {
       sessionId: manifest.sessionId,
       rev: manifest.rev,
@@ -826,14 +1188,8 @@ export class CapsuleSyncRuntime {
     },
     paseo?: PaseoApi,
   ): Promise<ResumeOperationResult> {
-    const store = this.createStore();
-    return executeResumeTransaction({
-      store,
-      secretStore: this.secretStore,
-      ageCipher: this.ageCipher,
-      settings: this.settings,
-      repoResolver: this.repoResolver,
-      intentStore: this.intentStore,
+    return this.runResume({
+      store: this.createStore(),
       paseo,
       sessionId: input.sessionId,
       rev: input.rev,
@@ -843,71 +1199,199 @@ export class CapsuleSyncRuntime {
       selectedRepoCandidateId: input.selectedRepoCandidateId,
       provider: input.provider,
       acknowledgeWarnings: input.acknowledgeWarnings,
-      signal: this.abortController.signal,
     });
   }
 
+  private takeOver(request: TakeoverRequest): Promise<ResumeOperationResult> {
+    const { expectedLocalGeneration, ...resume } = request;
+    return this.runResume({ ...resume, acknowledgeWarnings: true, autoRestored: true }, () => {
+      const head = this.queue.getLatestLocalHead(this.settings.hostId, request.sessionId);
+      return (
+        (head?.generation ?? 0) <= expectedLocalGeneration && !this.isSessionBusy(request.sessionId)
+      );
+    });
+  }
+
+  /**
+   * Runs a resume under the session lock so no capture or upload claim interleaves with it, then
+   * supersedes this host's older agents of the session before the lock is released.
+   */
+  private async runResume(
+    request: Omit<
+      ResumeTransactionParams,
+      | "secretStore"
+      | "ageCipher"
+      | "settings"
+      | "repoResolver"
+      | "intentStore"
+      | "ancestry"
+      | "signal"
+      | "fetchBudgetMs"
+    >,
+    stillWanted: () => boolean = () => true,
+  ): Promise<ResumeOperationResult> {
+    await this.queue.load();
+    this.ancestry.loadAcceptedHeads(this.queue.getAcceptedHeads());
+    const { paseo, sessionId } = request;
+
+    const { result, superseded } = await this.queue.withSessionLock(sessionId, async () => {
+      const done = this.intentStore.getCompletedOperation(request.operationId);
+      if (done) return { result: done, superseded: [] };
+      if (!stillWanted()) {
+        const cancelled: ResumeOperationResult = {
+          ok: false,
+          operationId: request.operationId,
+          agentId: null,
+          workspaceId: null,
+          worktreePath: null,
+          delivery: "none",
+          initialPrompt: null,
+          warnings: [],
+          error: toErrorPayload(
+            new CapsuleSyncError("CONFLICT", "This session continued locally meanwhile.", true),
+          ),
+        };
+        return { result: cancelled, superseded: [] };
+      }
+      const outcome = await executeResumeTransaction({
+        ...request,
+        secretStore: this.secretStore,
+        ageCipher: this.ageCipher,
+        settings: this.settings,
+        repoResolver: this.repoResolver,
+        intentStore: this.intentStore,
+        ancestry: this.ancestry,
+        signal: this.abortController.signal,
+        fetchBudgetMs: this.fetchBudgetMs,
+      });
+      return {
+        result: outcome,
+        superseded:
+          outcome.ok && outcome.agentId && paseo && request.mode !== "fork"
+            ? await this.supersedeLocalAgents(paseo, sessionId, outcome.agentId)
+            : [],
+      };
+    });
+
+    if (paseo && result.delivery === "system-prompt" && superseded.length > 0) {
+      void this.retireAgents(paseo, request, superseded).catch(() => {});
+    }
+    return result;
+  }
+
+  /** Marks every older local agent of the session stale and returns those that can be archived. */
+  private async supersedeLocalAgents(
+    paseo: PaseoApi,
+    sessionId: UUID,
+    successorId: string,
+  ): Promise<AgentSnapshot[]> {
+    const supersede = (tracked: TrackedAgentState) => {
+      tracked.supersededBy = successorId;
+      if (tracked.activeTurnId === null) this.scheduler.closeSession(tracked.agentId);
+      this.saveMetadata(tracked, { [META_SUPERSEDED_BY]: successorId });
+    };
+    for (const tracked of this.agents.values()) {
+      if (tracked.sessionId === sessionId && tracked.agentId !== successorId) supersede(tracked);
+    }
+    try {
+      const listed = await this.archiver.findSessionAgents(paseo, sessionId);
+      const older = listed.filter(
+        (agent) =>
+          agent.id !== successorId &&
+          // Metadata can lag behind an agent that has just moved to its own session.
+          (this.agents.get(agent.id)?.sessionId ?? sessionId) === sessionId,
+      );
+      for (const agent of older) {
+        if (!this.agents.has(agent.id)) supersede(this.getOrTrackAgent(toHookAgent(agent), paseo));
+      }
+      return older;
+    } catch {
+      // Without a full agent list nothing is archived; the agents marked above stay contained.
+      return [];
+    }
+  }
+
+  private async retireAgents(
+    paseo: PaseoApi,
+    request: { store: SnapshotStore; sessionId: UUID; rev: Digest },
+    agents: AgentSnapshot[],
+  ): Promise<void> {
+    const successor = await request.store.getRevision(
+      request.sessionId,
+      request.rev,
+      this.abortController.signal,
+    );
+    if (!successor) return;
+    for (const agent of agents) {
+      if (this.abortController.signal.aborted) return;
+      await this.archiver.retire(paseo, request.sessionId, agent, successor);
+    }
+  }
+
+  private async loadSyncedReference(
+    sessionId: UUID,
+    agentId: string,
+    metadata: AgentSnapshot["metadata"],
+  ): Promise<SyncedReference | null> {
+    const lineage = readAgentLineage(metadata);
+    const restoredCopy = this.agents.get(agentId)?.awaitingFirstTurn ?? lineage.awaitingFirstTurn;
+    let ref: ContextRef;
+    if (restoredCopy) {
+      if (lineage.contextRef?.sessionId !== sessionId) return null;
+      ref = lineage.contextRef;
+    } else {
+      const head = this.queue.getAcknowledgedHead(this.settings.hostId, sessionId);
+      // A head no newer than the revision this agent was restored from predates the agent, so
+      // the turns it has taken since were never uploaded.
+      if (!head || head.generation <= (lineage.parentHead?.generation ?? 0)) return null;
+      ref = { sessionId, rev: head.rev, sourceHost: this.settings.hostId, mode: "full" };
+    }
+    const capsule = await this.loadContextCapsule(ref);
+    if (!Number.isFinite(Date.parse(capsule.capturedAt))) return null;
+    return {
+      rev: ref.rev,
+      capturedAt: capsule.capturedAt,
+      code: ref.mode === "conversation-only" ? null : capsule.code,
+      restoredCopy,
+    };
+  }
+
+  private async isStrictDescendant(
+    ancestorRev: Digest,
+    descendant: CapsuleManifest,
+  ): Promise<boolean> {
+    const { signal } = this.abortController;
+    const store = this.createStore();
+    const ancestor = await store.getRevision(descendant.sessionId, ancestorRev, signal);
+    return (
+      ancestor !== null &&
+      this.ancestry.isStrictAncestor(
+        store,
+        this.settings.trustedSigningKeys,
+        ancestor,
+        descendant,
+        signal,
+      )
+    );
+  }
+
+  /** Answers from local state only; it must stay cheap enough to poll. */
   async getStatus() {
     await this.queue.load();
-    const configIssues = validateActiveHostSettings(this.settings, {
-      allowLoopbackHttp: this.allowLoopbackHttp,
-    });
-    const secrets = await this.getSecretsStatus();
-    const secretsReady =
-      secrets.manifestSigningKey &&
-      (this.settings.backend === "local-dir" ||
-        (secrets.accessKeyId && secrets.secretAccessKey));
-
     const queueStatus = this.queue.getStatus();
-    const queueBytes = await this.queue.getQueueDiskBytes();
-    const budget = this.breaker.getBudgetSnapshot();
-
-    let divergedCount = 0;
-    let latestPeer: {
-      sessionId: UUID;
-      rev: Digest;
-      sourceHost: HostId;
-      capturedAt: CapsuleManifest["capturedAt"];
-      state: CapsuleState;
-      badgeStatus: CapsuleSummaryItem["badgeStatus"];
-    } | null = null;
-
-    if (this.settings.enabled && configIssues.length === 0 && secretsReady) {
-      try {
-        const listed = await this.listCapsules({ limit: 25 });
-        for (const item of listed.items) {
-          if (item.badgeStatus === "diverged") divergedCount += 1;
-          if (!latestPeer && item.sourceHost !== this.settings.hostId) {
-            latestPeer = {
-              sessionId: item.sessionId,
-              rev: item.rev,
-              sourceHost: item.sourceHost,
-              capturedAt: item.capturedAt,
-              state: item.state,
-              badgeStatus: item.badgeStatus,
-            };
-          }
-        }
-      } catch {
-        // Offline or storage unreachable — status still reports local queue cleanly.
-      }
-    }
-
     return {
       enabled: this.settings.enabled,
       hostId: this.settings.hostId,
       backend: this.settings.backend,
       queueDepth: queueStatus.depth,
-      queueBytes,
-      putsToday: budget.putsReserved,
+      putsToday: this.breaker.getBudgetSnapshot().putsReserved,
       maxDailyPuts: this.settings.maxDailyPuts,
       circuitState: this.breaker.getCircuitState(),
-      lastSyncAt: queueStatus.lastSyncAt,
       lastError: queueStatus.lastError ?? this.lastRuntimeError,
-      divergedCount,
-      latestPeer,
-      configIssues,
-      secretsReady,
+      configIssues: validateActiveHostSettings(this.settings, {
+        allowLoopbackHttp: this.allowLoopbackHttp,
+      }),
+      secrets: await this.getSecretsReadiness(),
     };
   }
 
@@ -931,11 +1415,14 @@ export class CapsuleSyncRuntime {
       detail: ageStatus.diagnostic,
     });
 
-    const secrets = await this.getSecretsStatus();
+    this.signingKey = null;
+    const secrets = await this.getSecretsReadiness();
     checks.push({
       name: "secret-store",
-      ok: secrets.storeKind !== "unsupported",
-      detail: `Store: ${secrets.storeKind} (ageIdentity=${secrets.ageIdentity}, signingKey=${secrets.manifestSigningKey}, r2Keys=${secrets.accessKeyId && secrets.secretAccessKey})`,
+      ok: secrets.ready,
+      detail: secrets.ready
+        ? `All secrets are in ${secrets.storeKind}.`
+        : `Missing from ${secrets.storeKind}: ${secrets.missingSecrets.join(", ")}.`,
     });
 
     const configIssues = validateActiveHostSettings(this.settings, {
@@ -967,39 +1454,46 @@ export class CapsuleSyncRuntime {
     };
   }
 
-  async getSecretsStatus() {
-    const [ageIdentity, accessKeyId, secretAccessKey, manifestSigningKey] = await Promise.all([
-      this.secretStore.has("ageIdentity").catch(() => false),
-      this.secretStore.has("accessKeyId").catch(() => false),
-      this.secretStore.has("secretAccessKey").catch(() => false),
-      this.secretStore.has("manifestSigningKey").catch(() => false),
-    ]);
+  private async getSecretsReadiness(): Promise<SecretsReadiness> {
+    const required: SecretName[] = ["ageIdentity", "manifestSigningKey"];
+    if (this.settings.backend === "r2") required.unshift("accessKeyId", "secretAccessKey");
+    const present = await Promise.all(
+      required.map((name) => this.secretStore.has(name).catch(() => false)),
+    );
+    const missingSecrets = required.filter((_, i) => !present[i]);
 
     let signingPublicKey: string | null = null;
-    let signingKeyFingerprint: string | null = null;
-    if (manifestSigningKey) {
-      try {
-        const buf = await this.secretStore.read("manifestSigningKey");
-        try {
-          signingPublicKey = derivePublicKeyBase64Url(buf.toString("utf8"));
-          signingKeyFingerprint = publicKeyFingerprint(signingPublicKey);
-        } finally {
-          buf.fill(0);
-        }
-      } catch {
-        // Ignore corrupted key read in status check.
-      }
+    if (!missingSecrets.includes("manifestSigningKey")) {
+      signingPublicKey = await this.readSigningPublicKey();
+      // Stored but unusable is as good as missing: nothing could be signed.
+      if (!signingPublicKey) missingSecrets.push("manifestSigningKey");
     }
-
     return {
+      ready: missingSecrets.length === 0,
       storeKind: this.secretStore.kind,
-      ageIdentity,
-      accessKeyId,
-      secretAccessKey,
-      manifestSigningKey,
+      missingSecrets,
       signingPublicKey,
-      signingKeyFingerprint,
+      signingKeyFingerprint: signingPublicKey ? publicKeyFingerprint(signingPublicKey) : null,
     };
+  }
+
+  /** Reading a native secret starts a helper process, so the derived public key is cached. */
+  private async readSigningPublicKey(): Promise<string | null> {
+    if (this.signingKey && this.now() < this.signingKey.expiresAtMs) {
+      return this.signingKey.publicKey;
+    }
+    try {
+      const buf = await this.secretStore.read("manifestSigningKey");
+      try {
+        const publicKey = derivePublicKeyBase64Url(buf.toString("utf8"));
+        this.signingKey = { publicKey, expiresAtMs: this.now() + SIGNING_KEY_CACHE_MS };
+        return publicKey;
+      } finally {
+        buf.fill(0);
+      }
+    } catch {
+      return null;
+    }
   }
 
   async dispose(): Promise<void> {
@@ -1017,6 +1511,11 @@ export class CapsuleSyncRuntime {
       clearInterval(this.peerPollTimer);
       this.peerPollTimer = null;
     }
+    if (this.peerGoneTimer) {
+      clearTimeout(this.peerGoneTimer);
+      this.peerGoneTimer = null;
+    }
+    this.presence.dispose();
     this.scheduler.dispose();
     this.intentStore.clear();
     this.agents.clear();

@@ -5,7 +5,6 @@ import {
   listCapsulesRpc,
   resumeCapsuleRpc,
   retryCapsuleRpc,
-  secretsStatusRpc,
   statusCapsuleRpc,
   validateCapsuleRpc,
 } from "./shared/rpc";
@@ -60,6 +59,10 @@ export default function contribute(server: PluginServerContext) {
     runtime.onAgentClose(agent, paseo);
   });
 
+  const stopAgentArchive = server.addHook("agent.archive.after", async ({ agent }) => {
+    runtime.onAgentArchive(agent);
+  });
+
   const stopAgentOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
     runtime.attachPaseo(paseo);
     return runtime.prepareAgentOpen(request);
@@ -93,10 +96,6 @@ export default function contribute(server: PluginServerContext) {
     runtime.attachPaseo(paseo);
     return runtime.validateEnvironment();
   });
-  server.handle(secretsStatusRpc, async (_input, { paseo }) => {
-    runtime.attachPaseo(paseo);
-    return runtime.getSecretsStatus();
-  });
 
   return async () => {
     disposed = true;
@@ -104,6 +103,7 @@ export default function contribute(server: PluginServerContext) {
     stopTurnBefore();
     stopTurnAfter();
     stopAgentClose();
+    stopAgentArchive();
     stopAgentOpen();
     await runtime.dispose();
   };

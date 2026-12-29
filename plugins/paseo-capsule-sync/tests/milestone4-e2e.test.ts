@@ -401,13 +401,14 @@ describe("Milestone 4: End-to-end cross-host capture -> encrypt -> store -> fork
         },
         providers: {
           listAvailable: async () => ({
-            providers: [{ provider: "antigravity/gemini-4-neon", available: true }],
+            providers: [{ provider: "antigravity", available: true }],
           }),
+          listModels: async () => ({ models: [{ id: "gemini-4-neon" }] }),
         },
         agents: {
           create: async (opts: { cwd: string; labels?: Record<string, string> }) => {
             // Simulate Paseo daemon calling agent.open.before hook during create!
-            const openRes = rogRuntime.prepareAgentOpen({
+            const openRes = await rogRuntime.prepareAgentOpen({
               agentId: "rog-agent-99",
               workspaceId: "ws-rog-wt",
               provider: "antigravity/gemini-4-neon",

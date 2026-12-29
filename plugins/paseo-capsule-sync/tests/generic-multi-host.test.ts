@@ -452,8 +452,9 @@ describe("Generic Multi-Host Support & Migration", () => {
       const mockPaseo = {
         providers: {
           listAvailable: async () => ({
-            providers: [{ provider: "antigravity/gemini-4-neon", available: true }],
+            providers: [{ provider: "antigravity", available: true }],
           }),
+          listModels: async () => ({ models: [{ id: "gemini-4-neon" }] }),
         },
         agents: {
           create: async (opts: { title?: string }) => {
@@ -559,8 +560,10 @@ describe("Generic Multi-Host Support & Migration", () => {
     });
     assert.deepEqual(openedScreens[0], { screenId: "resume" });
 
-    assert.equal(calls.slashCommands.length, 1);
-    assert.equal(calls.slashCommands[0].name, "resume");
+    assert.deepEqual(
+      calls.slashCommands.map((c) => c.name),
+      ["resume", "capture"],
+    );
     assert.equal(calls.slashCommands[0].argumentHint, "[host-id]");
     calls.slashCommands[0].onSubmit({
       args: "Work-Laptop",

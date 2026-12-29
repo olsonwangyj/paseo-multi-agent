@@ -98,6 +98,8 @@ const baseManifestFields = {
   version: z.literal(1),
   sessionId: uuidSchema,
   sourceHost: hostIdSchema,
+  /** Paseo server ID of the capturing daemon; the key is omitted entirely when unavailable. */
+  sourceServerId: z.string().min(1).max(256).optional(),
   rev: digestSchema,
   parentRev: digestSchema.nullable(),
   generation: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),

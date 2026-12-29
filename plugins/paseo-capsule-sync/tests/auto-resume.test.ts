@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -40,6 +40,9 @@ import type { SnapshotStore } from "../server/storage/store";
 
 const TEST_AGE_RECIPIENT = "age1" + "q".repeat(58);
 const TEST_AGE_IDENTITY = "AGE-SECRET-KEY-1" + "Q".repeat(58);
+
+/** Puts just-captured capsules past the 10 min quiet period unregistered peers must meet. */
+const laterNow = () => Date.now() + 60 * 60_000;
 
 function createMockAgeCipher(): AgeCipher {
   const runner: ProcessRunner = {
@@ -363,14 +366,15 @@ describe("Wake Auto-Restore & Notifications", () => {
           workspaces: { list: async () => ({ entries: [] }) },
           providers: {
             listAvailable: async () => ({
-              providers: [{ provider: "antigravity/gemini-4-neon", available: true }],
+              providers: [{ provider: "antigravity", available: true }],
             }),
+            listModels: async () => ({ models: [{ id: "gemini-4-neon" }] }),
           },
           agents: {
             create: async (opts: { cwd: string; prompt?: string; title?: string; labels?: Record<string, string> }) => {
               createCalls.push(opts);
               const agentId = `standby-agent-${createCalls.length}`;
-              const openRes = runtimeRef.current.prepareAgentOpen({
+              const openRes = await runtimeRef.current.prepareAgentOpen({
                 agentId,
                 workspaceId: `ws-${createCalls.length}`,
                 provider: "antigravity/gemini-4-neon",
@@ -435,6 +439,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "rog-blobs"),
         autoResumeStatePath: statePath,
         enableFsWatch: false,
+        now: laterNow,
       });
       runtimeRef.current = rogRuntime1;
       const rogPaseo = makeRogPaseo(runtimeRef, true);
@@ -502,6 +507,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "rog-blobs"),
         autoResumeStatePath: statePath,
         enableFsWatch: false,
+        now: laterNow,
       });
       runtimeRef.current = rogRuntime2;
       const res3 = await rogRuntime2.pollPeerCapsules(makeRogPaseo(runtimeRef, true));
@@ -566,7 +572,10 @@ describe("Wake Auto-Restore & Notifications", () => {
 
       let createCount = 0;
       const mockPaseo = {
-        providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }),
+          listModels: async () => ({ models: [{ id: "claude-opus-5-6" }] }),
+        },
         agents: {
           create: async () => {
             createCount += 1;
@@ -597,6 +606,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "b"),
         autoResumeStatePath: join(root, "state.json"),
         enableFsWatch: false,
+        now: laterNow,
       });
 
       const res = await rogRuntime.pollPeerCapsules(mockPaseo);
@@ -662,7 +672,10 @@ describe("Wake Auto-Restore & Notifications", () => {
 
       let createCount = 0;
       const mockPaseo = {
-        providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }),
+          listModels: async () => ({ models: [{ id: "claude-opus-5-6" }] }),
+        },
         agents: {
           create: async () => {
             createCount += 1;
@@ -694,6 +707,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "b"),
         autoResumeStatePath: statePath,
         enableFsWatch: false,
+        now: laterNow,
       });
 
       const res1 = await rogRuntime.pollPeerCapsules(mockPaseo);
@@ -757,7 +771,10 @@ describe("Wake Auto-Restore & Notifications", () => {
 
       let createCount = 0;
       const mockPaseo = {
-        providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }),
+          listModels: async () => ({ models: [{ id: "claude-opus-5-6" }] }),
+        },
         agents: {
           create: async () => {
             createCount += 1;
@@ -790,6 +807,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "b"),
         autoResumeStatePath: join(root, "state.json"),
         enableFsWatch: false,
+        now: laterNow,
       });
 
       const res = await rogRuntime.pollPeerCapsules(mockPaseo);
@@ -825,7 +843,10 @@ describe("Wake Auto-Restore & Notifications", () => {
       const unmappedPaseo = {
         projects: { list: async () => ({ projects: [] }) },
         workspaces: { list: async () => ({ entries: [] }) },
-        providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }),
+          listModels: async () => ({ models: [{ id: "claude-opus-5-6" }] }),
+        },
         agents: {
           create: async () => {
             createCount += 1;
@@ -859,6 +880,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "rb"),
         autoResumeStatePath: statePath,
         enableFsWatch: false,
+        now: laterNow,
       });
 
       const res1 = await rogRuntime.pollPeerCapsules(unmappedPaseo);
@@ -924,7 +946,10 @@ describe("Wake Auto-Restore & Notifications", () => {
 
       const createdTitles: string[] = [];
       const slowPaseo = {
-        providers: { listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "claude", available: true }] }),
+          listModels: async () => ({ models: [{ id: "claude-opus-5-6" }] }),
+        },
         agents: {
           create: async (opts: { title?: string }) => {
             await new Promise((r) => setTimeout(r, 35));
@@ -961,6 +986,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         autoResumeStatePath: join(root, "state.json"),
         startupPollDelayMs: 5_000,
         enableFsWatch: false,
+        now: laterNow,
       });
 
       // Fire 5 concurrent pollPeerCapsules() calls -> single-flight ensures only 1 execution runs and restores at most 3!
@@ -1016,6 +1042,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         autoResumeStatePath: join(root, "bstate.json"),
         startupPollDelayMs: 10,
         enableFsWatch: false,
+        now: laterNow,
       });
       brokenRuntime.startBackgroundDrain();
       const brokenPoll = await brokenRuntime.pollPeerCapsules();
@@ -1083,7 +1110,10 @@ describe("Wake Auto-Restore & Notifications", () => {
       const appendedCards: unknown[] = [];
       let agentCreateCount = 0;
       const mockPaseo1 = {
-        providers: { listAvailable: async () => ({ providers: [{ provider: "antigravity", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "antigravity", available: true }] }),
+          listModels: async () => ({ models: [{ id: "gemini-4-neon" }] }),
+        },
         agents: {
           create: async () => {
             agentCreateCount += 1;
@@ -1121,6 +1151,7 @@ describe("Wake Auto-Restore & Notifications", () => {
         blobsDir: join(root, "b"),
         autoResumeStatePath: join(root, "state.json"),
         enableFsWatch: false,
+        now: laterNow,
       });
 
       const poll1 = await rogRuntime.pollPeerCapsules(mockPaseo1);
@@ -1216,7 +1247,10 @@ describe("Wake Auto-Restore & Notifications", () => {
       const rogMockPaseo2 = {
         projects: { list: async () => ({ projects: [{ projectDisplayName: "Repo", projectRootPath: rogRepo }] }) },
         workspaces: { list: async () => ({ entries: [] }) },
-        providers: { listAvailable: async () => ({ providers: [{ provider: "antigravity", available: true }] }) },
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "antigravity", available: true }] }),
+          listModels: async () => ({ models: [{ id: "gemini-4-neon" }] }),
+        },
         agents: {
           create: async () => {
             throw new Error("Should not create agent when base commit is missing");
@@ -1225,6 +1259,8 @@ describe("Wake Auto-Restore & Notifications", () => {
         },
       } as unknown as PaseoApi;
 
+      // The origin is unreachable, so the isolated fetch cannot supply the missing base either.
+      await rename(originBare, join(root, "origin-offline.git"));
       const poll2 = await rogRuntime.pollPeerCapsules(rogMockPaseo2);
       assert.equal(poll2.actions.length, 1);
       assert.equal(poll2.actions[0].outcome, "skipped_blocked");

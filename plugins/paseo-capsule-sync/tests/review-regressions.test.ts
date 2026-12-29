@@ -144,6 +144,7 @@ describe("Review Regressions: Findings #1 - #7", () => {
     process.on("unhandledRejection", onUnhandled);
 
     const root = await mkdtemp(join(tmpdir(), "paseo-lifecycle-"));
+    let runtime: CapsuleSyncRuntime | null = null;
     try {
       const missingAgeRunner: ProcessRunner = {
         async run() {
@@ -157,7 +158,7 @@ describe("Review Regressions: Findings #1 - #7", () => {
           };
         },
       };
-      const runtime = new CapsuleSyncRuntime({
+      runtime = new CapsuleSyncRuntime({
         initialSettings: {
           ...DEFAULT_HOST_SETTINGS,
           enabled: true,
@@ -196,8 +197,11 @@ describe("Review Regressions: Findings #1 - #7", () => {
         mockPaseo,
       );
 
-      await new Promise((r) => setTimeout(r, 80));
-      const status = await runtime.getStatus();
+      let status = await runtime.getStatus();
+      for (let i = 0; i < 400 && status.lastError === null; i += 1) {
+        await new Promise((r) => setTimeout(r, 25));
+        status = await runtime.getStatus();
+      }
       assert.ok(status.lastError !== null, "Expected sanitized runtime error recorded in status");
       await runtime.dispose();
 
@@ -235,6 +239,7 @@ describe("Review Regressions: Findings #1 - #7", () => {
 
       assert.equal(unhandled.length, 0, `Unhandled rejections occurred: ${String(unhandled[0])}`);
     } finally {
+      await runtime?.dispose();
       process.off("unhandledRejection", onUnhandled);
       await rm(root, { recursive: true, force: true });
     }
@@ -598,9 +603,10 @@ describe("Review Regressions: Findings #1 - #7", () => {
             listAvailable: async () => ({
               providers: [
                 { provider: "broken-provider", available: false },
-                { provider: "codex/gpt-5", available: true },
+                { provider: "codex", available: true },
               ],
             }),
+            listModels: async () => ({ models: [{ id: "gpt-5" }] }),
           },
           agents: {
             create: async (opts: { config: { provider: string } }) => {
@@ -691,8 +697,7 @@ describe("Review Regressions: Findings #1 - #7", () => {
       },
     };
     const cleanup = registerSlashCommands(mockClient as unknown as Parameters<typeof registerSlashCommands>[0]);
-    assert.equal(seen.has("resume"), true);
-    assert.equal(seen.size, 1);
+    assert.deepEqual([...seen].sort(), ["capture", "resume"]);
     cleanup();
   });
 });

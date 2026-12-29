@@ -46,6 +46,9 @@ export interface CaptureAgentInput {
   paseo?: PaseoApi;
   timelineEntriesOverride?: readonly RawTimelineEntry[];
   cachedCapsule?: ConversationCapsule | null;
+  /** Capsule this agent was restored from, so its history survives the next handoff. */
+  inheritedCapsule?: ConversationCapsule | null;
+  sourceServerId?: string | null;
   previousManifest?: CapsuleManifest | null;
   force?: boolean;
   coalescePending?: boolean;
@@ -59,6 +62,9 @@ export interface CaptureAgentOutcome {
   skippedUnchanged?: boolean;
   codeStatus: CodeStatus;
 }
+
+/** Conversation time of a capsule whose timeline could not be read: it vouches for no message. */
+const UNREAD_CONVERSATION_AT: Timestamp = "1970-01-01T00:00:00.000Z";
 
 async function fetchTimelineEntries(
   agentId: string,
@@ -181,13 +187,14 @@ export async function executeCapturePipeline(
       interrupted: input.interrupted,
       code: codeMeta,
       codeBlockReason,
+      inherited: input.inheritedCapsule,
     });
   } else if (input.cachedCapsule) {
     // Always align code & codeBlockReason with the current capture so capsule.code.bundle
     // NEVER disagrees with manifest.bundle.
     capsule = {
+      // Keeps its own `capturedAt`: the timeline could not be read, so newer messages may be missing.
       ...input.cachedCapsule,
-      capturedAt,
       lastTurn: input.cachedCapsule.lastTurn
         ? {
             ...input.cachedCapsule.lastTurn,
@@ -203,7 +210,7 @@ export async function executeCapturePipeline(
       sourceHost: settings.hostId,
       sourceOS,
       sourceShell,
-      capturedAt,
+      capturedAt: UNREAD_CONVERSATION_AT,
       cwd: input.cwd,
       repoTopLevel,
       agentTitle: input.agentTitle,
@@ -212,6 +219,7 @@ export async function executeCapturePipeline(
       interrupted: input.interrupted,
       code: codeMeta,
       codeBlockReason,
+      inherited: input.inheritedCapsule,
     });
   }
 
@@ -281,6 +289,7 @@ export async function executeCapturePipeline(
     version: 1,
     sessionId: input.sessionId,
     sourceHost: settings.hostId,
+    ...(input.sourceServerId ? { sourceServerId: input.sourceServerId } : {}),
     parentRev: input.parentRev,
     generation: input.generation,
     capturedAt,

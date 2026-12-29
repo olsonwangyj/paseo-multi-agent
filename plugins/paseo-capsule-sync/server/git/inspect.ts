@@ -153,6 +153,15 @@ export async function resolveRepoIdentity(
   };
 }
 
+export async function hasCommit(
+  repoPath: string,
+  sha: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const res = await runGit(["-C", repoPath, "cat-file", "-e", `${sha}^{commit}`], { signal });
+  return res.exitCode === 0;
+}
+
 export async function inspectRepository(
   cwd: string,
   options: InspectOptions = {},

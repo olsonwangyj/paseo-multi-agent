@@ -1,22 +1,39 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { captureNowRpc } from "../shared/rpc";
 import { hostIdSchema } from "../shared/schemas";
 
 export function registerSlashCommands(client: PluginClientContext): () => void {
-  const openResume = (args: string, openScreen: (input: { screenId: string; params?: Record<string, string> }) => void) => {
-    const parsedHost = hostIdSchema.safeParse(args);
-    const params: Record<string, string> = parsedHost.success ? { host: parsedHost.data } : {};
-    openScreen({ screenId: "resume", params });
-  };
-
-  return client.addSlashCommand({
+  const stopResume = client.addSlashCommand({
     name: "resume",
     description: "Open Capsule Sync to continue a conversation in a fresh worktree",
     argumentHint: "[host-id]",
     context: "workspace",
     onSubmit({ args, openScreen }) {
-      openResume(args, openScreen);
+      const host = hostIdSchema.safeParse(args);
+      openScreen({ screenId: "resume", params: host.success ? { host: host.data } : {} });
     },
   });
+
+  // Capture is automatic; this covers file systems whose watcher misses changes. It has no UI, so
+  // a refusal is thrown for Paseo to report.
+  const stopCapture = client.addSlashCommand({
+    name: "capture",
+    description: "Capture this conversation for Capsule Sync now",
+    argumentHint: "",
+    context: "agent",
+    async onSubmit({ agent, rpc }) {
+      if (agent.background || agent.parentAgentId) {
+        throw new Error("Only top-level agents can be captured.");
+      }
+      const result = await rpc(captureNowRpc, { agentId: agent.id });
+      if (!result.scheduled) throw new Error(result.message);
+    },
+  });
+
+  return () => {
+    stopCapture();
+    stopResume();
+  };
 }
 
 export function registerCommandCenterItems(client: PluginClientContext): () => void {
