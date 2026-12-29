@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -527,20 +527,15 @@ export const sessionOf = (agent: FakeAgent) => String(agent.metadata["capsuleSyn
 export async function createClones(root: string, ...names: string[]): Promise<string[]> {
   const origin = join(root, "origin.git");
   await runGit(["init", "--bare", "-b", "main", origin]);
-  const paths: string[] = [];
-  for (const name of names) {
-    const path = join(root, name);
-    await runGit(["clone", origin, path]);
-    await git(path, "config", "user.name", "Dev");
-    await git(path, "config", "user.email", "dev@example.test");
-    await git(path, "config", "core.autocrlf", "false");
-    if (paths.length === 0) {
-      await writeFile(join(path, "app.ts"), "export const v = 1;\n", "utf8");
-      await git(path, "add", ".");
-      await git(path, "commit", "-m", "init");
-      await git(path, "push", "-u", "origin", "HEAD:main");
-    }
-    paths.push(path);
-  }
-  return paths;
+  const [first, ...rest] = names.map((name) => join(root, name));
+  await runGit(["clone", origin, first]);
+  await git(first, "config", "user.name", "Dev");
+  await git(first, "config", "user.email", "dev@example.test");
+  await git(first, "config", "core.autocrlf", "false");
+  await writeFile(join(first, "app.ts"), "export const v = 1;\n", "utf8");
+  await git(first, "add", ".");
+  await git(first, "commit", "-m", "init");
+  await git(first, "push", "-u", "origin", "HEAD:main");
+  for (const path of rest) await cp(first, path, { recursive: true });
+  return [first, ...rest];
 }
