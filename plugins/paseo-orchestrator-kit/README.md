@@ -1,34 +1,37 @@
 # Paseo Orchestrator Kit
 
-A provider-agnostic Paseo plugin (`>=0.22.4`) providing quota-aware role routing, a deterministic manual 3-round expert council, scoped workflow instructions, and code-level guardrails.
+A provider-agnostic Paseo plugin (`>=0.22.4`) with quota-aware role routing, a manual 3-round expert council, and code-level guardrails. It never modifies an agent's system prompt.
 
 ## Modules
 
-All four modules operate independently and work with any provider and model catalog discovered dynamically from the Paseo daemon:
+The three modules are independent and work with any provider and model that Paseo discovers.
 
-1. **Quota-Aware Role Router**:
-   - Discovers enabled providers, selectable models, thinking options, and available usage windows via `paseo.providers`.
-   - Supports built-in roles (`architecture`, `acceptance`, `hard-dev`, `review`, `feature`, `simple-dev`, `docs`, `docs-deep`, `council`) and arbitrary user-defined custom roles.
-   - Supports ordered pinned models with thinking-option selection, per-role and global exclusions, optional minimum quota tiers, custom quota pools, and bounded cooldowns.
-   - Exposes native agent tools `route_model` and (optionally) `record_cooldown`.
+1. **Routing** (on by default)
+   - Attaches the `route_model` tool, and optionally `record_cooldown`, to interactive sessions. Background, delegated, council, worker, and history sessions are skipped.
+   - Ranks models by quota for each role: `architecture`, `acceptance`, `hard-dev`, `review`, `feature`, `simple-dev`, `docs`, `docs-deep`. The tool also accepts `council` and existing custom roles.
+   - Supports ordered pins, thinking options, exclusions, minimum tiers, and cooldowns.
 
-2. **Deterministic Expert Council (Manual Only)**:
-   - Started exclusively by explicit user actions (`/council <question>`, Command Center, or Dashboard).
-   - Supports automatic diverse panel selection (2-3 distinct families) or manual selection of any 2-3 distinct selectable models (including multiple models from the same provider).
-   - Executes a synchronized 3-round protocol (blind proposals, anonymized cross-critique, forced convergence) with deterministic TypeScript synthesis, timeline result cards, and durable participant cleanup/reconciliation.
+2. **Expert Council** (off by default, manual only)
+   - Starts from `/council <question>` or the dashboard, with 2-3 models chosen automatically or by hand.
+   - Runs blind proposals, anonymized critique, and a final vote. TypeScript code combines the votes, with no moderator model.
+   - An approval covers only the panel that was shown. If the panel changes before the start, the server rejects it.
 
-3. **Workflow Instructions**:
-   - Disabled by default (`none`). Supports a generic English `three-track` workflow preset or custom instructions.
-   - Injects via `agent.open.before` only for interactive sessions matching workspace filters and explicit orchestrator agent selection (or `orchestratorKit.role = "orchestrator"` metadata), preserving existing instructions and excluding background, delegated, council, worker, and history sessions.
+3. **Guardrails** (off by default)
+   - Rules: `force-push`, `force-with-lease`, `hard-reset`, `secret-read`, `secret-export`. Each is `off`, `audit-only`, or `deny`.
+   - Covers terminal launches, setup/teardown/port commands, and tool permission requests.
+   - Audit entries hold reason codes and opaque references only.
 
-4. **Code-Level Guardrails**:
-   - Disabled by default; individual rules (`force-push`, `force-with-lease`, `hard-reset`, `secret-read`, `secret-export`) default to `audit-only` and support `off`, `audit-only`, and `deny`.
-   - Covers waiting hooks (`terminal.create.before`, `command.run.before`) and asynchronous pending tool permission requests (`agent.permission.before` + `agent.permission.after` reconciliation).
-   - Persists strictly sanitized audit entries (allowlisted reason codes and opaque references only) and optional notifications after confirmed denials.
+## Interface
 
-## Local Development & Verification
+- **Composer pill**: hidden unless a council is running, a guardrail fired, a cooldown is active, or quota is low. Each alert can be dismissed and returns only if it recurs or escalates.
+- **Dashboard**: Routing, Council, and Audit. Audit is hidden while guardrails are off and there are no events.
+- **Settings**: one switch per module, with rarely used controls under **Advanced**.
 
-Run the TypeScript compiler check, automated test suite (100% mocked SDK, zero live LLM calls), and tarball verification from `plugins/paseo-orchestrator-kit/`:
+## Upgrading from settings v1
+
+Settings migrate to v2 automatically. The workflow prompt and the pill switch are removed. Quota pools, model mappings, and custom roles have no editor any more, but stay saved and in effect; **Advanced** shows `Legacy overrides active` when there are any.
+
+## Development
 
 ```bash
 npm run typecheck
@@ -36,12 +39,12 @@ npm test
 npm pack --dry-run --ignore-scripts
 ```
 
-## Architecture & Directory Layout
+Tests use a fake Paseo harness and make no model calls.
 
-- `shared/`: Zod v4 schemas, settings definition, RPC/subscription contracts, and pure helpers.
-- `server/`: Node 22 runtime, atomic state store (`~/.paseo/orchestrator-kit-state.json`), provider/quota catalog, role router, 3-round council coordinator & cleanup, prompt injection, and guardrails engine.
-- `client/`: React Native primitives and `@getpaseo/plugin/client/ui` surfaces (Dashboard, Settings with searchable model picker and role editor, Composer Pill, Slash Command & Command Center registrations, Council timeline card).
-- `tests/`: Unit, lifecycle, cleanup, guardrail, prompt, and integration tests using a deterministic fake Paseo harness.
+- `shared/`: Zod schemas, settings and migration, RPC and subscription contracts.
+- `server/`: state store (`~/.paseo/orchestrator-kit-state.json`), model catalog, router, council, tool attachment, guardrails.
+- `client/`: React Native dashboard, settings, composer pill, timeline card, and commands.
+- `tests/`: unit and integration tests.
 
 ## License
 

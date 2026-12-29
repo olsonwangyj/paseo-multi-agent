@@ -745,29 +745,24 @@ test("Finding 8 & 9: Pending denial TTL emits 'unconfirmed', prompt delimiters a
     const dummyStatus: KitStatus = {
       revision: 0,
       observedAt: clock.iso(),
-      showPill: true,
       modules: {
         routerEnabled: true,
         councilEnabled: false,
-        promptPreset: "none",
-        guardsEnabled: false,
       },
       quotaSummary: {
-        label: "Quota unknown",
         headroomPct: null,
         tier: "unknown",
-        confidence: "unknown",
         modelOrPool: null,
       },
       activeCooldowns: [],
       activeCouncil: null,
       guardSummary: {
         enabled: false,
-        denyRuleCount: 0,
-        auditOnlyRuleCount: 5,
         recentAlertCount: 0,
+        auditTotal: 0,
+        latestAlertId: null,
+        latestAlertOutcome: null,
       },
-      pendingCleanupCount: 0,
       stateWarning: null,
     };
     bus.addSubscriber(

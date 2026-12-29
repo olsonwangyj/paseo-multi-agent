@@ -84,8 +84,6 @@ export const settingsSchema = z
 
     thresholds: thresholdsSchema.prefault({}),
 
-    showPill: z.boolean().default(true),
-
     router: z
       .strictObject({
         enabled: z.boolean().default(true),
@@ -102,19 +100,6 @@ export const settingsSchema = z
         strictReadOnly: z.boolean().default(false),
         preapprovedBilling: z.boolean().default(false),
       })
-      .prefault({}),
-
-    prompt: z
-      .strictObject({
-        preset: z.enum(["none", "three-track", "custom"]).default("none"),
-        custom: z.string().max(12000).default(""),
-        workspaceIds: idsSchema,
-        agentIds: idsSchema,
-      })
-      .refine(
-        (p) => p.preset !== "custom" || p.custom.trim().length > 0,
-        "Custom workflow instructions cannot be empty when preset is 'custom'",
-      )
       .prefault({}),
 
     guards: z
@@ -239,11 +224,35 @@ export type OrchestratorSettings = z.output<typeof settingsSchema>;
 
 export const DEFAULT_SETTINGS: OrchestratorSettings = settingsSchema.parse({});
 
+/**
+ * Drops the fields removed in v2 before the strict v2 schema validates the document,
+ * so a malformed legacy `prompt` cannot block the upgrade. Everything else, including
+ * unknown keys, is passed through for the schema to accept or reject.
+ */
+export function migrateOrchestratorSettings(
+  values: unknown,
+  fromVersion: number,
+): unknown {
+  if (
+    fromVersion >= 2 ||
+    typeof values !== "object" ||
+    values === null ||
+    Array.isArray(values)
+  ) {
+    return values;
+  }
+  const next: Record<string, unknown> = { ...values };
+  delete next.prompt;
+  delete next.showPill;
+  return next;
+}
+
 export const settingsDef = defineSettings({
   id: "orchestrator-kit",
   scope: "host",
-  version: 1,
+  version: 2,
   schema: settingsSchema,
+  migrate: migrateOrchestratorSettings,
 });
 
 export type RoleImportance = "P0" | "P1" | "P2" | "P3" | "special" | "custom";
@@ -311,6 +320,11 @@ export const BUILTIN_ROLES: readonly BuiltinRoleMeta[] = [
     guidance: "Diverse eligible panel suggestion; never starts a council automatically.",
   },
 ] as const;
+
+/** Roles offered in the UI. "council" stays routable through the route_model tool. */
+export const ROUTING_UI_ROLES: readonly BuiltinRoleMeta[] = BUILTIN_ROLES.filter(
+  (role) => role.id !== "council",
+);
 
 const BUILTIN_ROLE_MAP = new Map<string, BuiltinRoleMeta>(
   BUILTIN_ROLES.map((r) => [r.id, r]),

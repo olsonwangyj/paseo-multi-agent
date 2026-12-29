@@ -9,6 +9,8 @@ import { Loading, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import type { CouncilRun, CouncilStatus } from "../shared/council";
+import { canonicalModelKey } from "../shared/models";
 import {
   councilAbortRpc,
   councilClearRpc,
@@ -18,13 +20,18 @@ import {
   councilPreviewRpc,
   councilStartRpc,
 } from "../shared/rpc";
-import {
-  ActionChip,
-  formatHeadroom,
-  generateClientUuidV4,
-  PillBadge,
-  tierColor,
-} from "./settings-controls";
+import { ActionChip, ConfirmChip, PillBadge, tierColor } from "./settings-controls";
+import { generateClientUuidV4 } from "./utils";
+
+function isFinished(status: CouncilStatus): boolean {
+  return status === "completed" || status === "failed" || status === "aborted";
+}
+
+function statusColor(status: CouncilStatus, theme: PluginHostProps["theme"]): string {
+  if (status === "completed") return theme.colors.statusSuccess;
+  if (status === "failed") return theme.colors.statusDanger;
+  return theme.colors.statusWarning;
+}
 
 function WorkspaceOptionChip({
   workspaceRef,
@@ -74,11 +81,13 @@ export function CouncilView({
   const [activeDraftId, setActiveDraftId] = useState<string | undefined>(
     initialDraftId,
   );
-  const [billingApproved, setBillingApproved] = useState(false);
+  // The workspace and panel the user approved, so an approval never carries over to another
+  const [approvedPanel, setApprovedPanel] = useState<string | null>(null);
   const [requestId, setRequestId] = useState(() => generateClientUuidV4());
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     initialRunId ?? null,
   );
+  const [expandedRunIds, setExpandedRunIds] = useState<ReadonlySet<string>>(new Set());
 
   useEffect(() => {
     if (!workspaceId && workspaces.length > 0) {
@@ -120,10 +129,6 @@ export function CouncilView({
     setTriggerAgentId(loaded.agentId);
   }, [draftQuery.data?.draft?.draftId]);
 
-  const sm = theme.fontSize?.sm ?? 12;
-  const base = theme.fontSize?.base ?? 14;
-  const lg = theme.fontSize?.lg ?? 18;
-
   const previewQuery = useQuery({
     queryKey: ["paseo-orchestrator-kit", "council-preview", workspaceId],
     enabled: Boolean(workspaceId),
@@ -141,6 +146,16 @@ export function CouncilView({
     queryFn: () => getCouncil({ runId: selectedRunId! }),
   });
 
+  const preview = previewQuery.data;
+  const panelKeys = (preview?.panel ?? []).map((m) =>
+    canonicalModelKey(m.provider, m.model),
+  );
+  const panelIdentity = JSON.stringify([workspaceId, ...panelKeys]);
+  const billingApproved = approvedPanel === panelIdentity;
+  useEffect(() => {
+    setApprovedPanel(null);
+  }, [panelIdentity]);
+
   const startMutation = useMutation({
     mutationFn: () =>
       startCouncil({
@@ -150,6 +165,7 @@ export function CouncilView({
         ...(activeDraftId ? { draftId: activeDraftId } : {}),
         question: question.trim(),
         billingApproved,
+        expectedPanelKeys: panelKeys,
       }),
     onSuccess: (res) => {
       setSelectedRunId(res.runId);
@@ -157,360 +173,304 @@ export function CouncilView({
       setTriggerAgentId(undefined);
       setActiveDraftId(undefined);
       setRequestId(generateClientUuidV4());
-      toast.show("Expert council started.", { variant: "success" });
+      setApprovedPanel(null);
       void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to start council.");
+      // The panel may have changed since it was shown
+      void queryClient.invalidateQueries({
+        queryKey: ["paseo-orchestrator-kit", "council-preview"],
+      });
     },
   });
 
   const abortMutation = useMutation({
     mutationFn: (runId: string) => abortCouncil({ runId }),
     onSuccess: () => {
-      toast.show("Abort requested for active council.", { variant: "warning" });
       void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to abort council.");
     },
   });
 
   const clearMutation = useMutation({
     mutationFn: () => clearCouncils({}),
-    onSuccess: (res) => {
+    onSuccess: () => {
       setSelectedRunId(null);
-      toast.show(`Cleared ${res.removed} council run(s).`, { variant: "info" });
       void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Failed to clear runs.");
     },
   });
 
-  const preview = previewQuery.data;
-  const runDetail = detailQuery.data?.run;
+  const runDetail = selectedRunId ? detailQuery.data?.run : null;
+  const runs = listQuery.data?.items ?? [];
   const canStart =
     Boolean(workspaceId) &&
     Boolean(question.trim()) &&
-    Boolean(preview?.enabled && preview?.ready) &&
+    Boolean(preview?.enabled && preview.ready) &&
     (!preview?.requiresBillingApproval || billingApproved) &&
     !startMutation.isPending;
 
+  const sm = theme.fontSize?.sm ?? 12;
+  const base = theme.fontSize?.base ?? 14;
+  const muted = { color: theme.colors.foregroundMuted, fontSize: sm };
+  const warning = { color: theme.colors.statusWarning, fontSize: sm };
+
+  const toggleRounds = (runId: string) =>
+    setExpandedRunIds((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(runId)) next.add(runId);
+      return next;
+    });
+
   return (
     <View style={{ gap: 16 }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: lg, fontWeight: "700" }}>
-        Expert Council (3-Round Blind Debate)
-      </Text>
+      {workspaces.length > 1 ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {workspaces.slice(0, 8).map((ws) => (
+            <WorkspaceOptionChip
+              key={ws.key}
+              workspaceRef={ws}
+              active={workspaceId === ws.id}
+              onSelect={setWorkspaceId}
+              theme={theme}
+            />
+          ))}
+        </View>
+      ) : null}
 
-      {/* Start new council form */}
-      <View
-        style={{
-          padding: 12,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 10,
-        }}
-      >
-        <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-          Start a manual council
-        </Text>
+      {!workspaceId ? (
+        <Text style={muted}>Open a workspace to start a council.</Text>
+      ) : previewQuery.isLoading ? (
+        <Loading />
+      ) : !preview ? (
+        <Text style={warning}>The council panel could not be loaded.</Text>
+      ) : !preview.enabled ? (
+        <Text style={muted}>Expert Council is off. Turn it on in Settings.</Text>
+      ) : (
+        <View style={{ gap: 10 }}>
+          {panelKeys.length > 0 ? (
+            <Text style={muted}>{panelKeys.join(" · ")}</Text>
+          ) : null}
+          {!preview.ready
+            ? preview.warnings.map((text) => (
+                <Text key={text} style={warning}>
+                  {text}
+                </Text>
+              ))
+            : null}
 
-        {workspaces.length > 0 ? (
-          <View style={{ gap: 4 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-              Workspace
-            </Text>
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {workspaces.slice(0, 8).map((ws) => (
-                <WorkspaceOptionChip
-                  key={ws.key}
-                  workspaceRef={ws}
-                  active={workspaceId === ws.id}
-                  onSelect={setWorkspaceId}
-                  theme={theme}
-                />
-              ))}
-            </View>
-          </View>
-        ) : (
-          <Text style={{ color: theme.colors.statusWarning, fontSize: sm }}>
-            Open a workspace in Paseo before starting an expert council.
-          </Text>
-        )}
-
-        {preview ? (
-          <View style={{ gap: 4 }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-              Panel ({preview.mode}, diversity: {preview.diversityBasis}):{" "}
-              {preview.panel.length > 0
-                ? preview.panel
-                    .map(
-                      (m) =>
-                        `${m.provider}/${m.model} (${m.tier} ${formatHeadroom(m.headroomPct)})`,
-                    )
-                    .join(" · ")
-                : "Unavailable"}
-            </Text>
-            {!preview.enabled ? (
-              <Text style={{ color: theme.colors.statusWarning, fontSize: sm }}>
-                Expert council is currently disabled in Settings.
-              </Text>
-            ) : null}
-            {preview.warnings.map((w, idx) => (
-              <Text key={idx} style={{ color: theme.colors.statusWarning, fontSize: sm }}>
-                {w}
-              </Text>
-            ))}
-          </View>
-        ) : null}
-
-        <TextInput
-          value={question}
-          onChangeText={setQuestion}
-          multiline
-          placeholder="Describe the architecture, debugging, or trade-off question to debate..."
-          placeholderTextColor={theme.colors.foregroundMuted}
-          style={{
-            minHeight: 72,
-            padding: 10,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface2,
-            color: theme.colors.foreground,
-            fontSize: sm,
-          }}
-        />
-
-        {preview?.requiresBillingApproval ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setBillingApproved((v) => !v)}
+          <TextInput
+            value={question}
+            onChangeText={setQuestion}
+            multiline
+            placeholder="Question for the council"
+            placeholderTextColor={theme.colors.foregroundMuted}
             style={{
-              padding: 8,
+              minHeight: 72,
+              padding: 10,
               borderRadius: 6,
               borderWidth: 1,
-              borderColor: billingApproved
-                ? theme.colors.statusSuccess
-                : theme.colors.statusWarning,
+              borderColor: theme.colors.border,
               backgroundColor: theme.colors.surface2,
+              color: theme.colors.foreground,
+              fontSize: sm,
+            }}
+          />
+
+          {preview.requiresBillingApproval ? (
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: billingApproved }}
+              onPress={() => setApprovedPanel(billingApproved ? null : panelIdentity)}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: sm }}>
+                [{billingApproved ? "x" : " "}] Send to these models. Usage may be billed.
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <View style={{ alignSelf: "flex-start" }}>
+            <ActionChip
+              label={startMutation.isPending ? "Starting..." : "Start council"}
+              theme={theme}
+              active
+              disabled={!canStart}
+              onPress={() => startMutation.mutate()}
+            />
+          </View>
+        </View>
+      )}
+
+      {runs.length > 0 ? (
+        <View style={{ gap: 8 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              justifyContent: "space-between",
+              alignItems: "center",
             }}
           >
-            <Text style={{ color: theme.colors.foreground, fontSize: sm }}>
-              [{billingApproved ? "x" : " "}] I approve dispatching this prompt and anonymized peer responses to the selected providers above.
+            <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
+              Recent runs
             </Text>
-          </Pressable>
-        ) : null}
-
-        {triggerAgentId ? (
-          <Text style={{ color: theme.colors.accent, fontSize: sm }}>
-            Staged from /council on agent {triggerAgentId.slice(0, 12)}: result timeline card will be posted back to that agent.
-          </Text>
-        ) : null}
-
-        <View style={{ flexDirection: "row", gap: 8 }}>
-          <ActionChip
-            label={
-              startMutation.isPending
-                ? "Starting..."
-                : preview?.requiresBillingApproval
-                  ? "Approve & Start Council"
-                  : "Start council"
-            }
-            theme={theme}
-            active
-            disabled={!canStart}
-            onPress={() => startMutation.mutate()}
-          />
-        </View>
-      </View>
-
-      {/* Recent Runs */}
-      <View style={{ gap: 8 }}>
-        <View
-          style={{
-            flexDirection: "row",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-            Recent runs ({listQuery.data?.total ?? 0})
-          </Text>
-          {(listQuery.data?.total ?? 0) > 0 ? (
-            <ActionChip
-              label="Clear history"
+            <ConfirmChip
+              label="Clear"
+              confirmLabel="Clear all runs"
               theme={theme}
-              danger
               disabled={clearMutation.isPending}
-              onPress={() => clearMutation.mutate()}
+              onConfirm={() => clearMutation.mutate()}
             />
-          ) : null}
-        </View>
-
-        {listQuery.isLoading ? (
-          <Loading />
-        ) : (listQuery.data?.items ?? []).length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-            No council runs recorded yet.
-          </Text>
-        ) : (
-          (listQuery.data?.items ?? []).map((item) => {
-            const active = selectedRunId === item.id;
-            const inProgress =
-              item.status !== "completed" &&
-              item.status !== "failed" &&
-              item.status !== "aborted";
-            return (
+          </View>
+          {runs.map((item) => (
+            <View
+              key={item.id}
+              style={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+            >
               <Pressable
-                key={item.id}
                 accessibilityRole="button"
-                onPress={() => setSelectedRunId(item.id)}
+                accessibilityState={{ selected: selectedRunId === item.id }}
+                onPress={() =>
+                  setSelectedRunId(selectedRunId === item.id ? null : item.id)
+                }
                 style={{
-                  padding: 12,
-                  borderRadius: 8,
+                  flex: 1,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: 10,
+                  borderRadius: 6,
                   borderWidth: 1,
-                  borderColor: active ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  gap: 4,
+                  borderColor:
+                    selectedRunId === item.id ? theme.colors.accent : theme.colors.border,
                 }}
               >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foreground, fontSize: sm, flex: 1 }}
                 >
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: base,
-                      fontWeight: "600",
-                      flex: 1,
-                    }}
-                  >
-                    {item.questionPreview}
-                  </Text>
-                  <PillBadge
-                    label={item.status}
-                    color={
-                      item.status === "completed"
-                        ? theme.colors.statusSuccess
-                        : item.status === "failed"
-                          ? theme.colors.statusDanger
-                          : theme.colors.statusWarning
-                    }
-                    theme={theme}
-                  />
-                </View>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                  Rounds: {item.roundsCompleted}/3 · Participants: {item.participantCount} · Cleanup: {item.cleanup}
-                  {item.consensus ? ` · Consensus: ${item.consensus}` : ""}
+                  {item.questionPreview}
                 </Text>
-                {inProgress ? (
-                  <View style={{ marginTop: 4, alignSelf: "flex-start" }}>
-                    <ActionChip
-                      label="Abort run"
-                      theme={theme}
-                      danger
-                      onPress={() => abortMutation.mutate(item.id)}
-                    />
-                  </View>
-                ) : null}
+                <PillBadge
+                  label={item.status}
+                  color={statusColor(item.status, theme)}
+                  theme={theme}
+                />
               </Pressable>
-            );
-          })
-        )}
-      </View>
-
-      {/* Selected Run Details */}
-      {runDetail ? (
-        <View
-          style={{
-            padding: 14,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.accent,
-            backgroundColor: theme.colors.surface1,
-            gap: 10,
-          }}
-        >
-          <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "700" }}>
-            Run {runDetail.id.slice(0, 8)} ({runDetail.status})
-          </Text>
-          <Text style={{ color: theme.colors.foreground, fontSize: sm }}>
-            Question: {runDetail.question}
-          </Text>
-
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {runDetail.panel.map((m) => (
-              <PillBadge
-                key={`${m.slot}-${m.label}`}
-                label={`${m.label}: ${m.provider}/${m.model}`}
-                color={tierColor(m.tier, theme)}
-                theme={theme}
-              />
-            ))}
-          </View>
-
-          {runDetail.resolution ? (
-            <View
-              style={{
-                padding: 10,
-                borderRadius: 6,
-                backgroundColor: theme.colors.surface2,
-                gap: 6,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-                Resolution ({runDetail.resolution.consensus})
-              </Text>
-              <Text style={{ color: theme.colors.foreground, fontSize: sm }}>
-                {runDetail.resolution.recommendation}
-              </Text>
-              {runDetail.resolution.persuasionShifts.length > 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                  Persuasion shifts: {runDetail.resolution.persuasionShifts.join(" | ")}
-                </Text>
+              {!isFinished(item.status) ? (
+                <ActionChip
+                  label="Abort"
+                  theme={theme}
+                  danger
+                  disabled={abortMutation.isPending}
+                  onPress={() => abortMutation.mutate(item.id)}
+                />
               ) : null}
-              {runDetail.resolution.tradeOffs.length > 0 ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                  Trade-offs: {runDetail.resolution.tradeOffs.join(" | ")}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-
-          {runDetail.rounds.map((rd) => (
-            <View
-              key={rd.round}
-              style={{
-                padding: 10,
-                borderRadius: 6,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface2,
-                gap: 6,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "700" }}>
-                Round {rd.round}
-              </Text>
-              {rd.entries.map((entry) => (
-                <View key={`${rd.round}-${entry.slot}`} style={{ gap: 2 }}>
-                  <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
-                    Proposal {entry.label} ({entry.status})
-                  </Text>
-                  {entry.sanitizedText ? (
-                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                      {entry.sanitizedText}
-                    </Text>
-                  ) : null}
-                </View>
-              ))}
             </View>
           ))}
         </View>
       ) : null}
+
+      {runDetail ? (
+        <RunDetail
+          run={runDetail}
+          theme={theme}
+          expanded={expandedRunIds.has(runDetail.id)}
+          onToggleRounds={() => toggleRounds(runDetail.id)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function RunDetail({
+  run,
+  theme,
+  expanded,
+  onToggleRounds,
+}: {
+  run: CouncilRun;
+  theme: PluginHostProps["theme"];
+  expanded: boolean;
+  onToggleRounds: () => void;
+}) {
+  const sm = theme.fontSize?.sm ?? 12;
+  const text = { color: theme.colors.foreground, fontSize: sm };
+  const muted = { color: theme.colors.foregroundMuted, fontSize: sm };
+  const strong = { ...text, fontWeight: "600" } as const;
+
+  return (
+    <View
+      style={{
+        padding: 12,
+        borderRadius: 8,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        gap: 10,
+      }}
+    >
+      {run.resolution ? (
+        <View style={{ gap: 6 }}>
+          <Text style={strong}>Resolution ({run.resolution.consensus})</Text>
+          <Text style={text}>{run.resolution.recommendation}</Text>
+          {run.resolution.persuasionShifts.length > 0 ? (
+            <Text style={muted}>Shifts: {run.resolution.persuasionShifts.join(" | ")}</Text>
+          ) : null}
+          {run.resolution.tradeOffs.length > 0 ? (
+            <Text style={muted}>Trade-offs: {run.resolution.tradeOffs.join(" | ")}</Text>
+          ) : null}
+        </View>
+      ) : null}
+      {run.errorCode ? (
+        <Text style={{ color: theme.colors.statusDanger, fontSize: sm }}>
+          {run.errorCode}
+        </Text>
+      ) : null}
+
+      <Text style={muted}>{run.question}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+        {run.panel.map((m) => (
+          <PillBadge
+            key={m.slot}
+            label={`${m.label}: ${m.provider}/${m.model}`}
+            color={tierColor(m.tier, theme)}
+            theme={theme}
+          />
+        ))}
+      </View>
+
+      {run.rounds.length > 0 ? (
+        <View style={{ alignSelf: "flex-start" }}>
+          <ActionChip
+            label={expanded ? "Hide rounds" : `Show rounds (${run.rounds.length})`}
+            theme={theme}
+            onPress={onToggleRounds}
+          />
+        </View>
+      ) : null}
+      {expanded
+        ? run.rounds.map((round) => (
+            <View key={round.round} style={{ gap: 6 }}>
+              <Text style={strong}>Round {round.round}</Text>
+              {round.entries.map((entry) => (
+                <View key={entry.slot} style={{ gap: 2 }}>
+                  <Text style={text}>
+                    {entry.label}
+                    {entry.status === "ok" ? "" : ` (${entry.status})`}
+                  </Text>
+                  {entry.sanitizedText ? (
+                    <Text style={muted}>{entry.sanitizedText}</Text>
+                  ) : null}
+                </View>
+              ))}
+            </View>
+          ))
+        : null}
     </View>
   );
 }

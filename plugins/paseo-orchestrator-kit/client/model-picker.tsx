@@ -8,13 +8,8 @@ import {
   type DiscoveredModel,
   type ModelPick,
 } from "../shared/models";
-import {
-  ActionChip,
-  formatHeadroom,
-  formatMinutesUntil,
-  PillBadge,
-  tierColor,
-} from "./settings-controls";
+import { ActionChip, QuotaBadge } from "./settings-controls";
+import { formatMinutesUntil } from "./utils";
 
 export interface ModelPickerProps {
   catalog: CatalogSnapshot | undefined;
@@ -29,7 +24,7 @@ export function ModelPicker({
   catalog,
   theme,
   selectedKeys = [],
-  placeholder = "Search provider or model...",
+  placeholder = "Search models",
   allowThinkingOption = true,
   onSelect,
 }: ModelPickerProps) {
@@ -41,7 +36,6 @@ export function ModelPicker({
 
   const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
   const sm = theme.fontSize?.sm ?? 12;
-  const base = theme.fontSize?.base ?? 14;
 
   const { filteredModels, totalMatching } = useMemo(() => {
     const models = catalog?.models ?? [];
@@ -93,8 +87,7 @@ export function ModelPicker({
 
       {erroredProviders.length > 0 ? (
         <Text style={{ color: theme.colors.statusWarning, fontSize: sm }}>
-          Provider discovery issues:{" "}
-          {erroredProviders.map((p) => `${p.provider} (${p.errorCode ?? "error"})`).join(", ")}
+          Unavailable: {erroredProviders.map((p) => p.provider).join(", ")}
         </Text>
       ) : null}
 
@@ -110,11 +103,11 @@ export function ModelPicker({
           }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
-            Select thinking option for {pendingModel.provider}/{pendingModel.model}
+            {pendingModel.provider}/{pendingModel.model}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
             <ActionChip
-              label="Provider default"
+              label="Default"
               theme={theme}
               active={selectedThinking === undefined}
               onPress={() => setSelectedThinking(undefined)}
@@ -131,7 +124,7 @@ export function ModelPicker({
           </View>
           <View style={{ flexDirection: "row", gap: 8 }}>
             <ActionChip
-              label="Add model"
+              label="Add"
               theme={theme}
               active
               onPress={() => {
@@ -158,15 +151,13 @@ export function ModelPicker({
 
       {totalMatching > filteredModels.length ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-          Showing {filteredModels.length} of {totalMatching} matching models - refine search to narrow results.
+          First {filteredModels.length} of {totalMatching}
         </Text>
       ) : null}
 
       {filteredModels.length === 0 ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-          {catalog
-            ? "No matching selectable models discovered on this host."
-            : "Loading discovered models..."}
+          {catalog ? "No matching models." : "Loading models..."}
         </Text>
       ) : (
         <View style={{ gap: 6 }}>
@@ -187,45 +178,23 @@ export function ModelPicker({
                   }
                 }}
                 style={{
+                  flexDirection: "row",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 8,
                   padding: 8,
                   borderRadius: 6,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
                   backgroundColor: theme.colors.surface1,
                   opacity: alreadySelected ? 0.5 : 1,
-                  gap: 4,
                 }}
               >
-                <View
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    gap: 8,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: base,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {m.provider}/{m.model}
-                  </Text>
-                  <PillBadge
-                    label={`${m.tier} (${formatHeadroom(m.headroomPct)})`}
-                    color={tierColor(m.tier, theme)}
-                    theme={theme}
-                  />
-                </View>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                  {m.label} · confidence: {m.quotaConfidence}
-                  {m.coolingDownUntil
-                    ? ` · cooldown ${formatMinutesUntil(m.coolingDownUntil)}`
-                    : ""}
-                  {alreadySelected ? " · selected" : ""}
+                <Text style={{ color: theme.colors.foreground, fontSize: sm, flexShrink: 1 }}>
+                  {key}
+                  {m.coolingDownUntil ? ` · ${formatMinutesUntil(m.coolingDownUntil)}` : ""}
                 </Text>
+                <QuotaBadge tier={m.tier} headroomPct={m.headroomPct} theme={theme} />
               </Pressable>
             );
           })}

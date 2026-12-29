@@ -1,7 +1,7 @@
 {
   "id": "paseo-orchestrator-kit",
   "name": "Orchestrator Kit",
-  "description": "Routes agent tasks using live model availability and quota, runs expert councils, and provides configurable workflow instructions and guardrails.",
+  "description": "Routes agent tasks using live model availability and quota, runs expert councils, and provides code-level guardrails.",
   "media": ["assets/screenshot-en.png"],
   "requirements": {
     "paseo": ">=0.22.4"

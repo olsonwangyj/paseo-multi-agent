@@ -7,13 +7,16 @@ import {
   councilRunSummarySchema,
   councilStatusSchema,
 } from "./council";
-import { auditEntrySchema, guardRuleNameSchema } from "./guardrails";
+import {
+  auditEntrySchema,
+  guardOutcomeSchema,
+  guardRuleNameSchema,
+} from "./guardrails";
 import {
   catalogSnapshotSchema,
   cooldownSchema,
   cooldownScopeSchema,
   idSchema,
-  quotaConfidenceSchema,
   quotaTierSchema,
 } from "./models";
 import { routeResultSchema, routingPreviewInputSchema } from "./routing";
@@ -21,18 +24,13 @@ import { routeResultSchema, routingPreviewInputSchema } from "./routing";
 export const kitStatusSchema = z.strictObject({
   revision: z.int().min(0),
   observedAt: z.iso.datetime(),
-  showPill: z.boolean(),
   modules: z.strictObject({
     routerEnabled: z.boolean(),
     councilEnabled: z.boolean(),
-    promptPreset: z.enum(["none", "three-track", "custom"]),
-    guardsEnabled: z.boolean(),
   }),
   quotaSummary: z.strictObject({
-    label: z.string().max(128),
     headroomPct: z.number().min(0).max(100).nullable(),
     tier: quotaTierSchema,
-    confidence: quotaConfidenceSchema,
     modelOrPool: z.string().max(256).nullable(),
   }),
   activeCooldowns: z.array(cooldownSchema),
@@ -45,11 +43,11 @@ export const kitStatusSchema = z.strictObject({
     .nullable(),
   guardSummary: z.strictObject({
     enabled: z.boolean(),
-    denyRuleCount: z.int().min(0).max(5),
-    auditOnlyRuleCount: z.int().min(0).max(5),
     recentAlertCount: z.int().min(0),
+    auditTotal: z.int().min(0),
+    latestAlertId: z.uuid().nullable(),
+    latestAlertOutcome: guardOutcomeSchema.nullable(),
   }),
-  pendingCleanupCount: z.int().min(0),
   stateWarning: z.string().max(256).nullable(),
 });
 export type KitStatus = z.output<typeof kitStatusSchema>;
@@ -58,7 +56,6 @@ export const kitStatusRpc = defineRpc({
   name: "kit.status",
   input: z.strictObject({
     workspaceId: z.string().max(256).optional(),
-    agentId: z.string().max(256).optional(),
   }),
   output: kitStatusSchema,
 });
@@ -145,6 +142,11 @@ export const councilStartRpc = defineRpc({
     draftId: z.uuid().optional(),
     question: z.string().min(1).max(COUNCIL_LIMITS.maxQuestionChars),
     billingApproved: z.boolean().default(false),
+    /** Canonical `provider/model` keys of the panel the user reviewed. */
+    expectedPanelKeys: z
+      .array(z.string().min(1).max(512))
+      .max(COUNCIL_LIMITS.maxParticipants)
+      .optional(),
   }),
   output: z.strictObject({
     runId: z.uuid(),
@@ -253,7 +255,6 @@ export const kitEventsSubscription = defineSubscription({
   name: "kit.events",
   input: z.strictObject({
     workspaceId: z.string().max(256).optional(),
-    agentId: z.string().max(256).optional(),
   }),
   event: kitEventSchema,
 });

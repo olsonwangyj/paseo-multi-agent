@@ -11,6 +11,7 @@ import {
   type Proposal,
   type RoundEntry,
 } from "../../shared/council";
+import { canonicalModelKey } from "../../shared/models";
 import type { CouncilDraft } from "../../shared/rpc";
 import {
   COUNCIL_CARD_KIND,
@@ -72,6 +73,7 @@ export interface StartCouncilInput {
   draftId?: string;
   question: string;
   billingApproved?: boolean;
+  expectedPanelKeys?: readonly string[];
 }
 
 export interface StartCouncilResult {
@@ -125,6 +127,18 @@ function withTimeout<T>(
       },
     );
   });
+}
+
+function matchesExpectedPanel(
+  panel: readonly PanelMember[],
+  expectedKeys: readonly string[],
+): boolean {
+  const actual = panel.map((m) => canonicalModelKey(m.provider, m.model)).sort();
+  const expected = [...expectedKeys].sort();
+  return (
+    actual.length === expected.length &&
+    actual.every((key, idx) => key === expected[idx])
+  );
 }
 
 export class CouncilCoordinator {
@@ -342,6 +356,14 @@ export class CouncilCoordinator {
         preview.warnings[0] ??
           `Council cannot start (${preview.errorCode ?? "panel_unavailable"}).`,
       );
+    }
+
+    // An approval (explicit or pre-approved) covers only the panel the caller reviewed
+    if (
+      input.expectedPanelKeys !== undefined &&
+      !matchesExpectedPanel(preview.panel, input.expectedPanelKeys)
+    ) {
+      throw new Error("The council panel changed. Review it and start again.");
     }
 
     if (

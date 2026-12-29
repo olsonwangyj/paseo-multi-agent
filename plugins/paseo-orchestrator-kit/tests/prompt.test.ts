@@ -9,9 +9,7 @@ import {
   applyAgentOpenContributions,
   PARENT_AGENT_LABEL,
   PURPOSE_METADATA_KEY,
-  ROLE_METADATA_KEY,
 } from "../server/prompt/injection";
-import { THREE_TRACK_PRESET, WORKFLOW_MARKER } from "../server/prompt/presets";
 import { DEFAULT_SETTINGS, settingsSchema } from "../shared/settings";
 
 const dummyTools = {
@@ -42,7 +40,7 @@ function makeOpenRequest(
     title: overrides.title ?? "Main",
     background: overrides.background ?? false,
     labels: overrides.labels ?? {},
-    metadata: overrides.metadata ?? { [ROLE_METADATA_KEY]: "orchestrator" },
+    metadata: overrides.metadata ?? {},
     capabilities: overrides.capabilities ?? {
       tools: true,
       disabledTools: [],
@@ -56,14 +54,30 @@ function makeOpenRequest(
   };
 }
 
-test("Injection is disabled by default", () => {
-  const req = makeOpenRequest();
-  const res = applyAgentOpenContributions(req, DEFAULT_SETTINGS, dummyTools);
-  // Router is enabled by default so route_model attaches, but prompt is NOT injected
-  assert.ok(res);
-  assert.equal(res.appendSystemPrompt, undefined);
+test("Routing tools attach without touching the system prompt", () => {
+  const existing = ["Existing team instruction"];
+  const settings = settingsSchema.parse({ router: { recordCooldown: true } });
+
+  for (const appendSystemPrompt of [undefined, existing]) {
+    // v1 used this metadata to opt a session in to workflow instructions
+    const req = makeOpenRequest({
+      appendSystemPrompt,
+      metadata: { "orchestratorKit.role": "orchestrator" },
+    });
+    const res = applyAgentOpenContributions(req, settings, dummyTools);
+    assert.ok(res);
+    assert.equal(res.appendSystemPrompt, appendSystemPrompt);
+    assert.deepEqual(
+      res.tools.map((t) => t.name),
+      ["route_model", "record_cooldown"],
+    );
+    assert.deepEqual({ ...res, tools: [] }, { ...req, tools: [] });
+  }
+  assert.deepEqual(existing, ["Existing team instruction"]);
+
+  const defaults = applyAgentOpenContributions(makeOpenRequest(), DEFAULT_SETTINGS, dummyTools);
   assert.deepEqual(
-    res.tools.map((t) => t.name),
+    defaults?.tools.map((t) => t.name),
     ["route_model"],
   );
 });
@@ -71,7 +85,6 @@ test("Injection is disabled by default", () => {
 test("Unsupported capabilities leave the request unchanged", () => {
   const settings = settingsSchema.parse({
     router: { enabled: true, recordCooldown: true },
-    prompt: { preset: "three-track", agentIds: ["agent-orch-1"] },
   });
   const req = makeOpenRequest({
     capabilities: {
@@ -85,30 +98,26 @@ test("Unsupported capabilities leave the request unchanged", () => {
   assert.equal(res, undefined);
 });
 
-test("Existing instructions are preserved and repeated application does not duplicate instructions", () => {
-  const settings = settingsSchema.parse({
-    router: { enabled: false },
-    prompt: { preset: "three-track", agentIds: ["agent-orch-1"] },
-  });
-  const req = makeOpenRequest({
-    appendSystemPrompt: ["Existing team instruction"],
-  });
-
-  const first = applyAgentOpenContributions(req, settings, dummyTools);
+test("Tools already attached by name are not duplicated", () => {
+  const settings = settingsSchema.parse({ router: { recordCooldown: true } });
+  const first = applyAgentOpenContributions(makeOpenRequest(), settings, dummyTools);
   assert.ok(first);
-  assert.equal(first.appendSystemPrompt?.length, 2);
-  assert.equal(first.appendSystemPrompt?.[0], "Existing team instruction");
-  assert.ok(first.appendSystemPrompt?.[1].includes(WORKFLOW_MARKER));
+  assert.equal(applyAgentOpenContributions(first, settings, dummyTools), undefined);
 
-  // Second application on already-injected request must not duplicate
-  const second = applyAgentOpenContributions(first, settings, dummyTools);
-  assert.equal(second, undefined);
+  const partial = applyAgentOpenContributions(
+    makeOpenRequest({ tools: [dummyTools.routeModel] }),
+    settings,
+    dummyTools,
+  );
+  assert.deepEqual(
+    partial?.tools.map((t) => t.name),
+    ["route_model", "record_cooldown"],
+  );
 });
 
 test("Background, delegated, council, worker, and history-only opens receive no contributions", () => {
   const settings = settingsSchema.parse({
     router: { enabled: true, recordCooldown: true },
-    prompt: { preset: "three-track", agentIds: ["agent-orch-1"] },
   });
 
   assert.equal(
@@ -149,57 +158,30 @@ test("Background, delegated, council, worker, and history-only opens receive no 
   );
 });
 
-test("Disabled tool names are respected and prompt/routing toggles remain independent", () => {
-  const settings = settingsSchema.parse({
-    router: { enabled: true, recordCooldown: true },
-    prompt: { preset: "none" },
-  });
-  const req = makeOpenRequest({
-    capabilities: {
-      tools: true,
-      disabledTools: ["route_model"],
-      appendSystemPrompt: true,
-      mcpServers: true,
-    },
-  });
-
-  const res = applyAgentOpenContributions(req, settings, dummyTools);
-  assert.ok(res);
+test("Disabled tool names and a disabled router are respected", () => {
+  const settings = settingsSchema.parse({ router: { recordCooldown: true } });
+  const res = applyAgentOpenContributions(
+    makeOpenRequest({
+      capabilities: {
+        tools: true,
+        disabledTools: ["route_model"],
+        appendSystemPrompt: true,
+        mcpServers: true,
+      },
+    }),
+    settings,
+    dummyTools,
+  );
   assert.deepEqual(
-    res.tools.map((t) => t.name),
+    res?.tools.map((t) => t.name),
     ["record_cooldown"],
   );
-  assert.equal(res.appendSystemPrompt, undefined);
 
-  // Prompt enabled while router disabled
-  const promptOnly = settingsSchema.parse({
-    router: { enabled: false },
-    prompt: { preset: "three-track", workspaceIds: ["ws-1"], agentIds: ["agent-orch-1"] },
-  });
-  const res2 = applyAgentOpenContributions(makeOpenRequest(), promptOnly, dummyTools);
-  assert.ok(res2);
-  assert.equal(res2.tools.length, 0);
-  assert.equal(res2.appendSystemPrompt?.length, 1);
-
-  // Non-selected agent without orchestrator metadata is not injected automatically
-  const untaggedReq = makeOpenRequest({
-    agentId: "other-agent",
-    metadata: {},
+  const routerOff = settingsSchema.parse({
+    router: { enabled: false, recordCooldown: true },
   });
   assert.equal(
-    applyAgentOpenContributions(untaggedReq, promptOnly, dummyTools),
+    applyAgentOpenContributions(makeOpenRequest(), routerOff, dummyTools),
     undefined,
   );
-});
-
-test("Three-track preset is provider-agnostic with no hardcoded personal identifiers", () => {
-  assert.ok(THREE_TRACK_PRESET.includes(WORKFLOW_MARKER));
-  const forbidden = ["gpt-6.3", "claude-fable", "gemini-4-neon", "mac", "rog"];
-  for (const term of forbidden) {
-    assert.equal(
-      new RegExp(`\\b${term}\\b`, "i").test(THREE_TRACK_PRESET),
-      false,
-      `Preset must not contain ${term}`,
-    );
-  }
 });
