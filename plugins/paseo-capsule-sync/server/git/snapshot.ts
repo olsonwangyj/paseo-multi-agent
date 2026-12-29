@@ -1,4 +1,4 @@
-import { access, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, copyFile, lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson } from "../../shared/canonical";
@@ -390,6 +390,17 @@ export async function captureCodeSnapshot(
       const workMap = new Map<string, IndexEntry>(stagedMap);
       const qObjectsDir = join(qDir, "objects");
 
+      // `git diff` refreshes the index it reads even with GIT_OPTIONAL_LOCKS=0. On the real index
+      // that would modify the user's repository and fail the consistency check below.
+      let scratchIndex: string | null = null;
+      const getScratchIndex = async (): Promise<string> => {
+        if (scratchIndex === null) {
+          scratchIndex = join(scratchDir, "index.source");
+          await copyFile(repo.indexPath, scratchIndex);
+        }
+        return scratchIndex;
+      };
+
       const diffFilesRes = await runGit(
         ["-C", repo.topLevel, "diff-files", "--raw", "-z", "--no-renames"],
         execOpts,
@@ -427,7 +438,7 @@ export async function captureCodeSnapshot(
         // (avoids false positives on clean unmodified committed files whose mtime/CRLF stat differs).
         const quietDiffRes = await runGit(
           ["-C", repo.topLevel, "diff", "--quiet", "--", relPath],
-          execOpts,
+          { ...execOpts, env: { GIT_INDEX_FILE: await getScratchIndex() } },
         );
         if (quietDiffRes.exitCode === 0) {
           continue;
