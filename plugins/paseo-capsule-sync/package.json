@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "Encrypted, serverless cross-machine handoff for Paseo conversations and Git worktrees.",
   "license": "MIT",
+  "author": "olsonwangyj",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/olsonwangyj/paseo-multi-agent.git",
