@@ -4,11 +4,11 @@ Paseo plugins, quota-aware routing CLI, and executable repository policy checks 
 
 ## Paseo Plugins
 
-- **[Capsule Sync (`plugins/paseo-capsule-sync`)](plugins/paseo-capsule-sync/README.md)** — Encrypted, serverless cross-machine handoff for Paseo conversations and 3-layer Git worktrees (Cloudflare R2 + `age` encryption + OS native secret stores + wake auto-restore).
+- **[Capsule Sync (`plugins/paseo-capsule-sync`)](plugins/paseo-capsule-sync/README.md)** — Encrypted, serverless cross-machine handoff for Paseo conversations and 3-layer Git worktrees (Cloudflare R2 + `age` encryption + OS native secret stores + peer-offline auto-takeover with guarded archival).
   ```bash
   paseo plugin add git:olsonwangyj/paseo-multi-agent:plugins/paseo-capsule-sync
   ```
-- **[Orchestrator Kit (`plugins/paseo-orchestrator-kit`)](plugins/paseo-orchestrator-kit/README.md)** — Provider-agnostic quota-aware role routing, deterministic manual 3-round expert council, scoped workflow instructions, and code-level guardrails.
+- **[Orchestrator Kit (`plugins/paseo-orchestrator-kit`)](plugins/paseo-orchestrator-kit/README.md)** — Provider-agnostic quota-aware role routing, deterministic manual 3-round expert council, and code-level guardrails.
   ```bash
   paseo plugin add git:olsonwangyj/paseo-multi-agent:plugins/paseo-orchestrator-kit
   ```
@@ -23,7 +23,7 @@ paseo-multi-agent/
 ├── .githooks/                       # Optional pre-commit & commit-msg hooks
 ├── plugins/
 │   ├── paseo-capsule-sync/          # Encrypted serverless cross-machine handoff plugin
-│   └── paseo-orchestrator-kit/      # Provider-agnostic router, council, prompt & guardrails plugin
+│   └── paseo-orchestrator-kit/      # Provider-agnostic router, expert council & guardrails plugin
 ├── scripts/
 │   ├── quota_router.py              # Live quota & login-aware model picker CLI
 │   ├── install_global_router.py     # Installs global `quota-router` CLI & optional profile sync
