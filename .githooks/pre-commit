@@ -1,0 +1,3 @@
+#!/usr/bin/env sh
+set -eu
+python3 scripts/repo_lint.py 2>/dev/null || python scripts/repo_lint.py

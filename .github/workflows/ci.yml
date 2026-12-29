@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-python-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run repository policy & boundary linter
+        run: python3 scripts/repo_lint.py
+      - name: Run Python unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  plugin-checks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        plugin:
+          - plugins/paseo-capsule-sync
+          - plugins/paseo-orchestrator-kit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: ${{ matrix.plugin }}
+        run: npm ci
+      - name: Typecheck
+        working-directory: ${{ matrix.plugin }}
+        run: npm run typecheck
+      - name: Test
+        working-directory: ${{ matrix.plugin }}
+        run: npm test
+      - name: Verify package tarball allowlist
+        working-directory: ${{ matrix.plugin }}
+        run: npm pack --dry-run --ignore-scripts
