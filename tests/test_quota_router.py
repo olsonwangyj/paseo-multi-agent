@@ -127,19 +127,46 @@ class QuotaRouterInvariantTests(unittest.TestCase):
         )
         self.assertEqual(st_expired["tier"], "ABUNDANT")
 
-    def test_feature_routing_uses_opus_only_when_abundant(self) -> None:
-        pools_normal = {
-            "claude": {"tier": "NORMAL", "reason": "normal"},
+    def test_feature_routing_uses_opus_at_normal_and_abundant(self) -> None:
+        pools_tight = {
+            "claude": {"tier": "TIGHT", "reason": "tight"},
             "antigravity:gemini": {"tier": "NORMAL", "reason": "normal"},
             "antigravity:3p": {"tier": "NORMAL", "reason": "normal"},
             "codex": {"tier": "ABUNDANT", "reason": "abundant"},
         }
-        res_normal = qr.pick_for_role("feature", pools_normal)
-        self.assertEqual(res_normal["pick"]["model"], "gemini-4-neon")
+        res_tight = qr.pick_for_role("feature", pools_tight)
+        self.assertEqual(res_tight["pick"]["model"], "gemini-4-neon")
 
-        pools_abundant = dict(pools_normal, claude={"tier": "ABUNDANT", "reason": "abundant"})
+        pools_normal = dict(pools_tight, claude={"tier": "NORMAL", "reason": "normal"})
+        res_normal = qr.pick_for_role("feature", pools_normal)
+        self.assertEqual(res_normal["pick"]["model"], "claude-opus-5-6")
+
+        pools_abundant = dict(pools_tight, claude={"tier": "ABUNDANT", "reason": "abundant"})
         res_abundant = qr.pick_for_role("feature", pools_abundant)
         self.assertEqual(res_abundant["pick"]["model"], "claude-opus-5-6")
+
+    def test_opus_5_6_primary_for_dev_review_and_council_without_fable(self) -> None:
+        pools_healthy = {
+            "claude": {"tier": "NORMAL", "reason": "normal"},
+            "codex": {"tier": "ABUNDANT", "reason": "abundant"},
+            "antigravity:gemini": {"tier": "ABUNDANT", "reason": "abundant"},
+            "antigravity:3p": {"tier": "BLOCK", "reason": "cooldown"},
+        }
+        for role in ("architecture", "hard-dev", "review", "feature", "acceptance"):
+            res = qr.pick_for_role(role, pools_healthy)
+            self.assertEqual(res["pick"]["provider"], "claude")
+            self.assertEqual(res["pick"]["model"], "claude-opus-5-6")
+
+        council = qr.pick_for_role("council", pools_healthy)
+        claude_member = [m for m in council["panel"] if m["family"] == "claude"][0]
+        self.assertEqual(claude_member["model"], "claude-opus-5-6")
+
+        for role, (_imp, chain) in qr.ROLE_CHAINS.items():
+            for _p, model, *_ in chain:
+                self.assertNotEqual(model, "claude-fable-5-2", f"fable unavailable on pro in {role}")
+        for _family, chain in qr.COUNCIL_FAMILIES:
+            for _p, model, *_ in chain:
+                self.assertNotEqual(model, "claude-fable-5-2")
 
     def test_simple_dev_emits_escalation_fuse_hint(self) -> None:
         pools = {"antigravity:gemini": {"tier": "NORMAL", "reason": "ok"}}

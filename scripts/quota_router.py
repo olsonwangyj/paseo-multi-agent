@@ -25,7 +25,7 @@ ROLE_CHAINS: Dict[str, Tuple[str, List[Tuple[str, str, Optional[str], str, str]]
     "architecture": (
         "P0",
         [
-            ("claude", "claude-fable-5-2", "high", "claude", "TIGHT"),
+            ("claude", "claude-opus-5-6", "high", "claude", "TIGHT"),
             ("codex", "gpt-6.3-astra", "xhigh", "codex", "TIGHT"),
             ("antigravity", "gemini-4-neon", "high", "antigravity:gemini", "TIGHT"),
             ("antigravity", "gemini-4-carbon", "high", "antigravity:gemini", "TIGHT"),
@@ -59,7 +59,7 @@ ROLE_CHAINS: Dict[str, Tuple[str, List[Tuple[str, str, Optional[str], str, str]]
     "feature": (
         "P2",
         [
-            ("claude", "claude-opus-5-6", "medium", "claude", "ABUNDANT"),
+            ("claude", "claude-opus-5-6", "medium", "claude", "NORMAL"),
             ("antigravity", "gemini-4-neon", "medium", "antigravity:gemini", "NORMAL"),
             ("antigravity", "gemini-helium", "medium", "antigravity:gemini", "TIGHT"),
         ],
@@ -104,7 +104,6 @@ COUNCIL_FAMILIES: List[Tuple[str, List[Tuple[str, str, Optional[str], str, str]]
     (
         "claude",
         [
-            ("claude", "claude-fable-5-2", "high", "claude", "TIGHT"),
             ("claude", "claude-opus-5-6", "high", "claude", "TIGHT"),
             ("antigravity", "claude-opus-5-5", "high", "antigravity:3p", "TIGHT"),
         ],
