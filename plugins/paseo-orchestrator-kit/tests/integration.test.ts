@@ -6,7 +6,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import { createServerContribution } from "../index.server";
-import { ROLE_METADATA_KEY } from "../server/prompt/injection";
 import {
   auditClearRpc,
   auditListRpc,
@@ -65,7 +64,7 @@ function makeOpenReq(): PluginSessionOpenRequest {
     title: "Orchestrator",
     background: false,
     labels: {},
-    metadata: { [ROLE_METADATA_KEY]: "orchestrator" },
+    metadata: { "orchestratorKit.role": "orchestrator" },
     capabilities: {
       tools: true,
       disabledTools: [],
@@ -78,8 +77,8 @@ function makeOpenReq(): PluginSessionOpenRequest {
   };
 }
 
-test("All 16 combinations of the four primary module toggles operate independently", async () => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "orch-int-16-"));
+test("All 8 combinations of the three module toggles operate independently", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "orch-int-8-"));
   try {
     const clock = new FakeClock();
     const harness = new FakePaseoHarness({
@@ -108,76 +107,63 @@ test("All 16 combinations of the four primary module toggles operate independent
       let comboIdx = 0;
       for (const routerEnabled of [false, true]) {
         for (const councilEnabled of [false, true]) {
-          for (const promptOn of [false, true]) {
-            for (const guardsEnabled of [false, true]) {
-              comboIdx += 1;
-              host.setSettings(
-                {
-                  router: { enabled: routerEnabled, recordCooldown: false },
-                  council: { enabled: councilEnabled },
-                  prompt: {
-                    preset: promptOn ? "three-track" : "none",
-                    agentIds: ["orch-1"],
-                  },
-                  guards: {
-                    enabled: guardsEnabled,
-                    forcePush: "deny",
-                  },
+          for (const guardsEnabled of [false, true]) {
+            comboIdx += 1;
+            host.setSettings(
+              {
+                router: { enabled: routerEnabled, recordCooldown: false },
+                council: { enabled: councilEnabled },
+                guards: {
+                  enabled: guardsEnabled,
+                  forcePush: "deny",
                 },
-                `rev-${comboIdx}`,
-              );
+              },
+              `rev-${comboIdx}`,
+            );
 
-              // Check status reflects exact module flags
-              const status = await host.callRpc(kitStatusRpc, { workspaceId: "ws-1" });
-              assert.equal(status.modules.routerEnabled, routerEnabled);
-              assert.equal(status.modules.councilEnabled, councilEnabled);
-              assert.equal(
-                status.modules.promptPreset,
-                promptOn ? "three-track" : "none",
-              );
-              assert.equal(status.modules.guardsEnabled, guardsEnabled);
+            // Check status reflects exact module flags
+            const status = await host.callRpc(kitStatusRpc, { workspaceId: "ws-1" });
+            assert.equal(status.modules.routerEnabled, routerEnabled);
+            assert.equal(status.modules.councilEnabled, councilEnabled);
+            assert.equal(status.guardSummary.enabled, guardsEnabled);
 
-              // Check agent.open.before independence
-              const opened = (await host.invokeHook("agent.open.before", {
-                request: makeOpenReq(),
-              })) as PluginSessionOpenRequest | undefined;
-              const hasRouteTool = Boolean(
-                opened?.tools.some((t) => t.name === "route_model"),
-              );
-              const hasPrompt = Boolean(
-                opened?.appendSystemPrompt && opened.appendSystemPrompt.length > 0,
-              );
-              assert.equal(hasRouteTool, routerEnabled);
-              assert.equal(hasPrompt, promptOn);
+            // Check agent.open.before independence
+            const opened = (await host.invokeHook("agent.open.before", {
+              request: makeOpenReq(),
+            })) as PluginSessionOpenRequest | undefined;
+            const hasRouteTool = Boolean(
+              opened?.tools.some((t) => t.name === "route_model"),
+            );
+            assert.equal(hasRouteTool, routerEnabled);
+            assert.equal(opened?.appendSystemPrompt, undefined);
 
-              // Check council preview readiness independent of routerEnabled
-              const preview = await host.callRpc(councilPreviewRpc, {
-                workspaceId: "ws-1",
-              });
-              assert.equal(preview.enabled, councilEnabled);
-              assert.equal(preview.ready, true);
+            // Check council preview readiness independent of routerEnabled
+            const preview = await host.callRpc(councilPreviewRpc, {
+              workspaceId: "ws-1",
+            });
+            assert.equal(preview.enabled, councilEnabled);
+            assert.equal(preview.ready, true);
 
-              // Check guardrail hook obeys guardsEnabled
-              const prevResponses = harness.permissionResponses.length;
-              await host.invokeHook("agent.permission.before", {
-                agent: makeHookAgent(),
-                request: {
-                  id: `perm-combo-${comboIdx}`,
-                  provider: "vendor-a",
-                  name: "bash",
-                  kind: "tool",
-                  detail: { type: "shell", command: "git push --force origin main" },
-                },
-              });
-              assert.equal(
-                harness.permissionResponses.length - prevResponses,
-                guardsEnabled ? 1 : 0,
-              );
-            }
+            // Check guardrail hook obeys guardsEnabled
+            const prevResponses = harness.permissionResponses.length;
+            await host.invokeHook("agent.permission.before", {
+              agent: makeHookAgent(),
+              request: {
+                id: `perm-combo-${comboIdx}`,
+                provider: "vendor-a",
+                name: "bash",
+                kind: "tool",
+                detail: { type: "shell", command: "git push --force origin main" },
+              },
+            });
+            assert.equal(
+              harness.permissionResponses.length - prevResponses,
+              guardsEnabled ? 1 : 0,
+            );
           }
         }
       }
-      assert.equal(comboIdx, 16);
+      assert.equal(comboIdx, 8);
     } finally {
       await dispose();
     }
@@ -275,7 +261,6 @@ test("Simultaneous subscriptions, provider hot-swap invalidation, cold startup, 
     });
     const subPill = await host.openSubscription(kitEventsSubscription, {
       workspaceId: "ws-1",
-      agentId: "orch-1",
     });
     assert.equal(subDash.events[0]?.type, "snapshot");
     assert.equal(subPill.events[0]?.type, "snapshot");

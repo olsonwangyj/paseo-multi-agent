@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  BUILTIN_ROLES,
   DEFAULT_SETTINGS,
+  migrateOrchestratorSettings,
+  ROUTING_UI_ROLES,
   settingsDef,
   settingsSchema,
 } from "../shared/settings";
@@ -17,14 +20,12 @@ test("Empty settings produce safe defaults", () => {
     conserve: 25,
     abundant: 60,
   });
-  assert.equal(parsed.showPill, true);
   assert.equal(parsed.router.enabled, true);
   assert.equal(parsed.router.recordCooldown, false);
   assert.equal(parsed.council.enabled, false);
   assert.deepEqual(parsed.council.panel, { mode: "auto" });
   assert.equal(parsed.council.roundSeconds, 90);
   assert.equal(parsed.council.keepRuns, 10);
-  assert.equal(parsed.prompt.preset, "none");
   assert.equal(parsed.guards.enabled, false);
   assert.equal(parsed.guards.forcePush, "audit-only");
   assert.equal(parsed.guards.forceWithLease, "audit-only");
@@ -162,20 +163,10 @@ test("Cross-field invariants reject duplicate pins, conflicting role pin/exclusi
     }).success,
     false,
   );
-
-  assert.equal(
-    settingsSchema.safeParse({
-      prompt: {
-        preset: "custom",
-        custom: "   ",
-      },
-    }).success,
-    false,
-  );
 });
 
-test("Per-pin minTier is backward-compatible with legacy pins and keeps settings version 1", () => {
-  assert.equal(settingsDef.version, 1);
+test("Per-pin minTier is backward-compatible with legacy pins and needs no migration", () => {
+  assert.equal(settingsDef.version, 2);
 
   const legacy = settingsSchema.parse({
     roles: [
@@ -325,4 +316,59 @@ test("Mixed inherited and explicit pin minTiers work in built-in and custom role
   assert.equal(parsed.roles[0].pins[2].minTier, "tight");
   assert.equal(parsed.roles[1].pins[0].minTier, "abundant");
   assert.equal(parsed.roles[1].pins[1].minTier, undefined);
+});
+
+test("v1 settings migrate to v2 without prompt or showPill and keep everything else", () => {
+  assert.equal(settingsDef.migrate, migrateOrchestratorSettings);
+
+  const v1 = {
+    showPill: false,
+    prompt: { preset: "three-track", agentIds: ["agent-1"] },
+    roles: [
+      { id: "review", pins: [{ provider: "alpha", model: "m1", minTier: "normal" }], excluded: [] },
+      { id: "security-review", pins: [], excluded: [], minTier: "tight" },
+    ],
+    excluded: [{ provider: "beta", model: "m2" }],
+    pools: [{ id: "pool-a", sourceId: "alpha", windows: ["daily"] }],
+    mappings: [{ provider: "alpha", model: "m1", pool: "pool-a", family: "fam" }],
+    guards: { enabled: true, forcePush: "deny" },
+  };
+  const original = structuredClone(v1);
+  const migrated = migrateOrchestratorSettings(v1, 1);
+  assert.deepEqual(v1, original, "Migration must not mutate its input");
+
+  const parsed = settingsSchema.parse(migrated);
+  assert.equal("prompt" in parsed, false);
+  assert.equal("showPill" in parsed, false);
+  assert.deepEqual(parsed.roles, v1.roles);
+  assert.deepEqual(parsed.excluded, v1.excluded);
+  assert.deepEqual(parsed.pools, v1.pools);
+  assert.deepEqual(parsed.mappings, v1.mappings);
+  assert.equal(parsed.guards.forcePush, "deny");
+});
+
+test("Migration survives a malformed legacy prompt but never hides unknown fields", () => {
+  const brokenPrompt = migrateOrchestratorSettings(
+    { prompt: { preset: "custom", custom: "", bogus: 1 }, showPill: "yes" },
+    1,
+  );
+  assert.deepEqual(settingsSchema.parse(brokenPrompt), DEFAULT_SETTINGS);
+
+  const withSecret = migrateOrchestratorSettings(
+    { prompt: {}, apiKey: "synthetic-not-allowed" },
+    1,
+  );
+  assert.equal(settingsSchema.safeParse(withSecret).success, false);
+
+  // v2 documents are not touched, so retired fields are rejected rather than ignored
+  const v2 = { showPill: true };
+  assert.equal(migrateOrchestratorSettings(v2, 2), v2);
+  assert.equal(settingsSchema.safeParse(v2).success, false);
+  assert.equal(migrateOrchestratorSettings(null, 1), null);
+});
+
+test("Routing UI offers eight roles while the backend keeps council", () => {
+  assert.equal(ROUTING_UI_ROLES.length, 8);
+  assert.equal(ROUTING_UI_ROLES.some((r) => r.id === "council"), false);
+  assert.equal(BUILTIN_ROLES.some((r) => r.id === "council"), true);
 });

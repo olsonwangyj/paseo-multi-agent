@@ -12,15 +12,7 @@ export function createCouncilTimelineCard(
 ): ComponentType<PluginTimelineItemProps<CouncilCardData>> {
   return function CouncilTimelineCard({ item, theme }) {
     const data = item.data;
-    const sm = theme.fontSize?.sm ?? 12;
-    const base = theme.fontSize?.base ?? 14;
-
-    const statusTone =
-      data.status === "completed"
-        ? theme.colors.statusSuccess
-        : data.status === "aborted"
-          ? theme.colors.statusWarning
-          : theme.colors.statusDanger;
+    const completed = data.status === "completed";
 
     return (
       <View
@@ -34,67 +26,40 @@ export function createCouncilTimelineCard(
           gap: 8,
         }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            justifyContent: "space-between",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 6,
-          }}
-        >
-          <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "700" }}>
-            Expert Council ({data.participantCount} panelists · {data.roundsCompleted}/3 rounds)
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: theme.fontSize?.base ?? 14,
+              fontWeight: "700",
+            }}
+          >
+            Expert Council
           </Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <PillBadge label={data.status} color={statusTone} theme={theme} />
-            <PillBadge
-              label={data.consensus}
-              color={theme.colors.accent}
-              theme={theme}
-            />
-          </View>
+          <PillBadge
+            label={completed ? data.consensus : data.status}
+            color={
+              completed
+                ? theme.colors.statusSuccess
+                : data.status === "aborted"
+                  ? theme.colors.statusWarning
+                  : theme.colors.statusDanger
+            }
+            theme={theme}
+          />
         </View>
-
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-          {data.questionPreview}
-        </Text>
-
-        <Text style={{ color: theme.colors.foreground, fontSize: sm }}>
-          {data.recommendation}
-        </Text>
-
-        {data.persuasionShifts.length > 0 ? (
-          <View style={{ gap: 2 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
-              Persuasion shifts
-            </Text>
-            {data.persuasionShifts.map((shift, idx) => (
-              <Text key={idx} style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                - {shift}
-              </Text>
-            ))}
-          </View>
+        {data.recommendation ? (
+          <Text
+            numberOfLines={3}
+            style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.sm ?? 12 }}
+          >
+            {data.recommendation}
+          </Text>
         ) : null}
-
-        {data.tradeOffs.length > 0 ? (
-          <View style={{ gap: 2 }}>
-            <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
-              Remaining trade-offs
-            </Text>
-            {data.tradeOffs.map((tradeOff, idx) => (
-              <Text key={idx} style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                - {tradeOff}
-              </Text>
-            ))}
-          </View>
-        ) : null}
-
         <View style={{ alignSelf: "flex-start" }}>
           <ActionChip
-            label="Open full discussion"
+            label="Details"
             theme={theme}
-            active
             onPress={() =>
               openScreen({
                 screenId: "dashboard",

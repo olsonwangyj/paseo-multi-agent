@@ -1,22 +1,8 @@
 import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { QuotaTier } from "../shared/models";
-
-export function generateClientUuidV4(): string {
-  const bytes = new Uint8Array(16);
-  const cryptoObj = globalThis.crypto;
-  if (cryptoObj && typeof cryptoObj.getRandomValues === "function") {
-    cryptoObj.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < 16; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
-}
+import { formatHeadroom } from "./utils";
 
 export function tierColor(
   tier: QuotaTier,
@@ -36,36 +22,20 @@ export function tierColor(
   }
 }
 
-export function formatHeadroom(headroomPct: number | null): string {
-  if (headroomPct === null || !Number.isFinite(headroomPct)) {
-    return "unknown";
-  }
-  return `${Math.round(headroomPct)}%`;
-}
-
-export function formatMinutesUntil(iso: string): string {
-  const diffMs = Date.parse(iso) - Date.now();
-  if (!Number.isFinite(diffMs) || diffMs <= 0) return "expired";
-  const mins = Math.max(1, Math.ceil(diffMs / 60_000));
-  if (mins >= 60) {
-    const hrs = Math.floor(mins / 60);
-    const rem = mins % 60;
-    return rem > 0 ? `${hrs}h ${rem}m` : `${hrs}h`;
-  }
-  return `${mins}m`;
-}
-
 export function PillBadge({
   label,
   color,
   theme,
+  accessibilityLabel,
 }: {
   label: string;
   color: string;
   theme: PluginHostProps["theme"];
+  accessibilityLabel?: string;
 }) {
   return (
     <View
+      accessibilityLabel={accessibilityLabel}
       style={{
         paddingHorizontal: 8,
         paddingVertical: 2,
@@ -84,6 +54,29 @@ export function PillBadge({
         {label}
       </Text>
     </View>
+  );
+}
+
+/** Quota percentage; the color carries the tier, which is spoken for screen readers. */
+export function QuotaBadge({
+  tier,
+  headroomPct,
+  theme,
+}: {
+  tier: QuotaTier;
+  headroomPct: number | null;
+  theme: PluginHostProps["theme"];
+}) {
+  const label = formatHeadroom(headroomPct);
+  return (
+    <PillBadge
+      label={label}
+      color={tierColor(tier, theme)}
+      theme={theme}
+      accessibilityLabel={
+        headroomPct === null ? `Quota ${tier}` : `Quota ${label}, ${tier}`
+      }
+    />
   );
 }
 
@@ -142,5 +135,47 @@ export function ActionChip({
         {label}
       </Text>
     </Pressable>
+  );
+}
+
+/** A destructive action that needs a second press. */
+export function ConfirmChip({
+  label,
+  confirmLabel,
+  onConfirm,
+  theme,
+  disabled = false,
+}: {
+  label: string;
+  confirmLabel: string;
+  onConfirm: () => void;
+  theme: PluginHostProps["theme"];
+  disabled?: boolean;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  if (!confirming) {
+    return (
+      <ActionChip
+        label={label}
+        theme={theme}
+        disabled={disabled}
+        onPress={() => setConfirming(true)}
+      />
+    );
+  }
+  return (
+    <View style={{ flexDirection: "row", gap: 6 }}>
+      <ActionChip label="Cancel" theme={theme} onPress={() => setConfirming(false)} />
+      <ActionChip
+        label={confirmLabel}
+        theme={theme}
+        danger
+        disabled={disabled}
+        onPress={() => {
+          setConfirming(false);
+          onConfirm();
+        }}
+      />
+    </View>
   );
 }

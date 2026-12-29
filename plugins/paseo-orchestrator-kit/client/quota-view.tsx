@@ -1,305 +1,169 @@
-import { type PluginHostProps, useRpc, useSettings } from "@getpaseo/plugin/client";
+import { type PluginHostProps, useRpc } from "@getpaseo/plugin/client";
 import { Loading, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Text, View } from "react-native";
+import type { Cooldown } from "../shared/models";
 import {
   catalogListRpc,
   catalogRefreshRpc,
   cooldownClearRpc,
-  kitStatusRpc,
   routingPreviewRpc,
 } from "../shared/rpc";
-import { BUILTIN_ROLES, settingsDef } from "../shared/settings";
-import {
-  ActionChip,
-  formatHeadroom,
-  formatMinutesUntil,
-  PillBadge,
-  tierColor,
-} from "./settings-controls";
+import { ROUTING_UI_ROLES } from "../shared/settings";
+import { ActionChip, QuotaBadge } from "./settings-controls";
+import { formatMinutesUntil } from "./utils";
 
 export function QuotaView({
   theme,
   workspaceId,
+  cooldowns,
 }: {
   theme: PluginHostProps["theme"];
   workspaceId?: string;
+  cooldowns: readonly Cooldown[];
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
-  const settings = useSettings(settingsDef);
-  const [selectedRole, setSelectedRole] = useState<string>("feature");
-
-  const availableRoleIds = useMemo(() => {
-    const ids = new Set<string>(BUILTIN_ROLES.map((r) => r.id));
-    if (settings.status === "ready") {
-      for (const r of settings.values.roles) {
-        ids.add(r.id);
-      }
-    }
-    return Array.from(ids);
-  }, [settings]);
+  const [role, setRole] = useState("feature");
 
   const listCatalog = useRpc(catalogListRpc);
   const refreshCatalog = useRpc(catalogRefreshRpc);
   const previewRouting = useRpc(routingPreviewRpc);
   const clearCooldown = useRpc(cooldownClearRpc);
-  const getStatus = useRpc(kitStatusRpc);
-
-  const sm = theme.fontSize?.sm ?? 12;
-  const base = theme.fontSize?.base ?? 14;
-  const lg = theme.fontSize?.lg ?? 18;
 
   const catalogQuery = useQuery({
     queryKey: ["paseo-orchestrator-kit", "catalog", workspaceId ?? "global"],
     queryFn: () => listCatalog({ workspaceId }),
   });
-
-  const statusQuery = useQuery({
-    queryKey: ["paseo-orchestrator-kit", "status", workspaceId ?? "global"],
-    queryFn: () => getStatus({ workspaceId }),
-  });
-
   const previewQuery = useQuery({
-    queryKey: ["paseo-orchestrator-kit", "routing-preview", selectedRole, workspaceId ?? "global"],
-    queryFn: () =>
-      previewRouting({
-        role: selectedRole,
-        workspaceId,
-        excluded: [],
-      }),
+    queryKey: ["paseo-orchestrator-kit", "routing-preview", role, workspaceId ?? "global"],
+    queryFn: () => previewRouting({ role, workspaceId, excluded: [] }),
   });
+
+  const invalidate = () =>
+    void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
 
   const refreshMutation = useMutation({
     mutationFn: () => refreshCatalog({ workspaceId }),
-    onSuccess: () => {
-      toast.show("Refreshed provider catalog.", { variant: "success" });
-      void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
-    },
+    onSuccess: invalidate,
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Failed to refresh catalog.");
+      toast.error(err instanceof Error ? err.message : "Failed to refresh.");
     },
   });
-
-  const clearCooldownMutation = useMutation({
-    mutationFn: (input: { scope: "provider" | "pool" | "model"; key: string }) =>
-      clearCooldown(input),
-    onSuccess: () => {
-      toast.show("Cooldown cleared.", { variant: "success" });
-      void queryClient.invalidateQueries({ queryKey: ["paseo-orchestrator-kit"] });
-    },
+  const clearMutation = useMutation({
+    mutationFn: (cd: Cooldown) => clearCooldown({ scope: cd.scope, key: cd.key }),
+    onSuccess: invalidate,
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Failed to clear cooldown.");
     },
   });
 
-  if (catalogQuery.isLoading) {
-    return <Loading />;
-  }
+  if (catalogQuery.isLoading) return <Loading />;
 
   const catalog = catalogQuery.data;
-  const cooldowns = statusQuery.data?.activeCooldowns ?? [];
+  const models = catalog?.models ?? [];
   const preview = previewQuery.data;
+
+  const muted = { color: theme.colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 };
+  const warning = { ...muted, color: theme.colors.statusWarning };
+  const modelText = {
+    color: theme.colors.foreground,
+    fontSize: theme.fontSize?.base ?? 14,
+    flexShrink: 1,
+  };
+  const row = {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 8,
+  } as const;
 
   return (
     <View style={{ gap: 16 }}>
-      {/* Header & Refresh */}
-      <View
-        style={{
-          flexDirection: "row",
-          justifyContent: "space-between",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 8,
-        }}
-      >
-        <Text style={{ color: theme.colors.foreground, fontSize: lg, fontWeight: "700" }}>
-          Discovered models and routing
-        </Text>
+      <View style={{ alignSelf: "flex-end" }}>
         <ActionChip
-          label={refreshMutation.isPending ? "Refreshing..." : "Refresh providers"}
+          label={refreshMutation.isPending ? "Refreshing..." : "Refresh"}
           theme={theme}
           disabled={refreshMutation.isPending}
           onPress={() => refreshMutation.mutate()}
         />
       </View>
 
-      {/* Active Cooldowns */}
       {cooldowns.length > 0 ? (
-        <View
-          style={{
-            padding: 12,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.statusWarning,
-            backgroundColor: theme.colors.surface1,
-            gap: 8,
-          }}
-        >
-          <Text style={{ color: theme.colors.statusWarning, fontSize: base, fontWeight: "600" }}>
-            Active cooldowns ({cooldowns.length})
-          </Text>
+        <View style={{ gap: 6 }}>
+          <Text style={warning}>Cooldowns</Text>
           {cooldowns.map((cd) => (
-            <View
-              key={`${cd.scope}:${cd.key}`}
-              style={{
-                flexDirection: "row",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 8,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: sm }}>
-                [{cd.scope}] {cd.key} · {cd.reason} · remaining {formatMinutesUntil(cd.expiresAt)}
+            <View key={`${cd.scope}:${cd.key}`} style={row}>
+              <Text style={modelText}>
+                {cd.key} · {formatMinutesUntil(cd.expiresAt)}
               </Text>
               <ActionChip
                 label="Clear"
                 theme={theme}
-                disabled={clearCooldownMutation.isPending}
-                onPress={() =>
-                  clearCooldownMutation.mutate({ scope: cd.scope, key: cd.key })
-                }
+                disabled={clearMutation.isPending}
+                onPress={() => clearMutation.mutate(cd)}
               />
             </View>
           ))}
         </View>
       ) : null}
 
-      {/* Role Routing Preview */}
-      <View
-        style={{
-          padding: 12,
-          borderRadius: 8,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 10,
-        }}
-      >
-        <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-          Routing preview by role
-        </Text>
+      <View style={{ gap: 8 }}>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          {availableRoleIds.map((roleId) => (
+          {ROUTING_UI_ROLES.map(({ id }) => (
             <ActionChip
-              key={roleId}
-              label={roleId}
+              key={id}
+              label={id}
               theme={theme}
-              active={selectedRole === roleId}
-              onPress={() => setSelectedRole(roleId)}
+              active={role === id}
+              onPress={() => setRole(id)}
             />
           ))}
         </View>
-
-        {preview ? (
-          <View style={{ gap: 6 }}>
-            {preview.pick ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-                  Primary: {preview.pick.provider}/{preview.pick.model}
-                  {preview.pick.thinkingOptionId ? ` (${preview.pick.thinkingOptionId})` : ""}
-                </Text>
-                <PillBadge
-                  label={`${preview.pick.tier} ${formatHeadroom(preview.pick.headroomPct)}`}
-                  color={tierColor(preview.pick.tier, theme)}
-                  theme={theme}
-                />
-                <PillBadge
-                  label={preview.pick.source}
-                  color={theme.colors.accent}
-                  theme={theme}
-                />
-              </View>
-            ) : (
-              <Text style={{ color: theme.colors.statusWarning, fontSize: sm }}>
-                No eligible model ({preview.status}).
-              </Text>
-            )}
-            {preview.fallback ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                Fallback: {preview.fallback.provider}/{preview.fallback.model} ({preview.fallback.tier})
-              </Text>
-            ) : null}
-            {preview.panel && preview.panel.length > 0 ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                Suggested council panel:{" "}
-                {preview.panel.map((p) => `${p.provider}/${p.model}`).join(", ")}
-              </Text>
-            ) : null}
-            {preview.skipped.length > 0 ? (
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                Skipped ({preview.skipped.length}):{" "}
-                {preview.skipped
-                  .slice(0, 5)
-                  .map((s) => `${s.provider}/${s.model} (${s.reasonCode})`)
-                  .join(", ")}
-              </Text>
-            ) : null}
+        {preview?.pick ? (
+          <View style={row}>
+            <Text style={{ ...modelText, fontWeight: "600" }}>
+              {preview.pick.provider}/{preview.pick.model}
+            </Text>
+            <QuotaBadge
+              tier={preview.pick.tier}
+              headroomPct={preview.pick.headroomPct}
+              theme={theme}
+            />
           </View>
+        ) : preview ? (
+          <Text style={warning}>No eligible model.</Text>
+        ) : previewQuery.isError ? (
+          <Text style={warning}>Routing is unavailable.</Text>
+        ) : null}
+        {preview?.fallback ? (
+          <Text style={muted}>
+            Fallback: {preview.fallback.provider}/{preview.fallback.model}
+          </Text>
         ) : null}
       </View>
 
-      {/* Discovered Models List */}
       <View style={{ gap: 8 }}>
-        <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-          Discovered selectable models ({catalog?.models.length ?? 0})
-        </Text>
-        {(catalog?.warnings ?? []).map((w, idx) => (
-          <Text key={idx} style={{ color: theme.colors.statusWarning, fontSize: sm }}>
-            {w}
+        {(catalog?.warnings ?? []).map((text) => (
+          <Text key={text} style={warning}>
+            {text}
           </Text>
         ))}
-        {(catalog?.models ?? []).length === 0 ? (
-          <View
-            style={{
-              padding: 14,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-            }}
-          >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-              No selectable models discovered. Enable a provider in Paseo and refresh.
-            </Text>
-          </View>
+        {models.length === 0 ? (
+          <Text style={muted}>
+            {catalogQuery.isError
+              ? "Models could not be loaded."
+              : "No models. Enable a provider in Paseo."}
+          </Text>
         ) : (
-          (catalog?.models ?? []).map((m) => (
-            <View
-              key={`${m.provider}/${m.model}`}
-              style={{
-                padding: 12,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                gap: 4,
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: "row",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 8,
-                }}
-              >
-                <Text style={{ color: theme.colors.foreground, fontSize: base, fontWeight: "600" }}>
-                  {m.provider}/{m.model}
-                </Text>
-                <PillBadge
-                  label={`${m.tier} (${formatHeadroom(m.headroomPct)})`}
-                  color={tierColor(m.tier, theme)}
-                  theme={theme}
-                />
-              </View>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
-                {m.label} · family: {m.family} ({m.familySource}) · confidence: {m.quotaConfidence}
-                {m.coolingDownUntil
-                  ? ` · cooldown ${formatMinutesUntil(m.coolingDownUntil)}`
-                  : ""}
+          models.map((m) => (
+            <View key={`${m.provider}/${m.model}`} style={row}>
+              <Text style={modelText}>
+                {m.provider} / {m.model}
+                {m.coolingDownUntil ? ` · ${formatMinutesUntil(m.coolingDownUntil)}` : ""}
               </Text>
+              <QuotaBadge tier={m.tier} headroomPct={m.headroomPct} theme={theme} />
             </View>
           ))
         )}

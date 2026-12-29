@@ -12,12 +12,15 @@ import type {
   AgentPermissionRequest,
   AgentPermissionResponse,
 } from "@getpaseo/protocol/agent-types";
-import type { GuardRuleName } from "../shared/guardrails";
-import type {
-  CatalogSnapshot,
-  CooldownScope,
-  ModelRef,
+import type { CleanupRecord } from "../shared/council";
+import type { AuditEntry, GuardRuleName } from "../shared/guardrails";
+import {
+  canonicalModelKey,
+  type CatalogSnapshot,
+  type CooldownScope,
+  type ModelRef,
 } from "../shared/models";
+import type { RouteResult } from "../shared/routing";
 import {
   kitStatusSchema,
   type KitEvent,
@@ -54,6 +57,41 @@ export interface OrchestratorRuntimeOptions {
   now?: () => number;
   resolveBranch?: BranchResolver;
   usageRefreshIntervalMs?: number;
+}
+
+/**
+ * True only when quota is the sole reason nothing can be routed. A model held back by a
+ * cooldown or a minimum tier still has quota, so it rules exhaustion out.
+ */
+function isQuotaExhausted(routed: RouteResult, catalog: CatalogSnapshot): boolean {
+  if (routed.pick) return false;
+  const tiers = new Map(
+    catalog.models.map((m) => [canonicalModelKey(m.provider, m.model), m.tier]),
+  );
+  const hasUsableAlternative = routed.skipped.some(
+    (s) =>
+      (s.reasonCode === "cooldown_active" || s.reasonCode === "below_min_tier") &&
+      tiers.get(canonicalModelKey(s.provider, s.model)) !== "exhausted",
+  );
+  return (
+    !hasUsableAlternative &&
+    routed.skipped.some((s) => s.reasonCode === "quota_exhausted")
+  );
+}
+
+/** Pending cleanup is routine; only records with a failed attempt are worth a warning. */
+function buildStateWarning(
+  storeWarning: string | null,
+  cleanupQueue: readonly CleanupRecord[],
+): string | null {
+  const failed = cleanupQueue.filter((r) => r.attempts > 0).length;
+  const parts = [
+    storeWarning,
+    failed > 0
+      ? `${failed} council agent${failed === 1 ? "" : "s"} could not be archived.`
+      : null,
+  ].filter((part): part is string => part !== null);
+  return parts.length > 0 ? parts.join(" ") : null;
 }
 
 export class OrchestratorRuntime {
@@ -225,9 +263,12 @@ export class OrchestratorRuntime {
 
   async getStatus(
     paseo: PaseoApi,
-    input: { workspaceId?: string; agentId?: string } = {},
+    input: { workspaceId?: string } = {},
   ): Promise<KitStatus> {
     this.attachPaseo(paseo);
+    // Captured before any read so a change that lands mid-computation leaves this
+    // status with an older revision than the event bus, which clients detect.
+    const revision = this.events.getRevision();
     const nowMs = this.now();
     const state = await this.store.loadSafe();
     const activeCooldowns = pruneExpiredCooldowns(state.cooldowns, nowMs);
@@ -247,43 +288,28 @@ export class OrchestratorRuntime {
     );
 
     const pick = routed.pick;
-    const quotaSummary = pick
+    const quotaSummary: KitStatus["quotaSummary"] = pick
       ? {
-          label:
-            pick.headroomPct !== null
-              ? `Quota ${Math.round(pick.headroomPct)}%`
-              : "Quota unknown",
           headroomPct: pick.headroomPct,
           tier: pick.tier,
-          confidence: pick.quotaConfidence,
           modelOrPool: `${pick.provider}/${pick.model}`,
         }
-      : {
-          label:
-            activeCooldowns.length > 0 ? "Cooldown active" : "Quota unknown",
-          headroomPct: null,
-          tier: "unknown" as const,
-          confidence: "unknown" as const,
-          modelOrPool: null,
-        };
-
-    const guardModes = [
-      this.settings.guards.forcePush,
-      this.settings.guards.forceWithLease,
-      this.settings.guards.hardReset,
-      this.settings.guards.secretRead,
-      this.settings.guards.secretExport,
-    ];
-    const denyRuleCount = guardModes.filter((m) => m === "deny").length;
-    const auditOnlyRuleCount = guardModes.filter(
-      (m) => m === "audit-only",
-    ).length;
+      : isQuotaExhausted(routed, catalog)
+        ? { headroomPct: 0, tier: "exhausted", modelOrPool: null }
+        : { headroomPct: null, tier: "unknown", modelOrPool: null };
 
     // Recent alerts in last 24h
     const dayAgoMs = nowMs - 24 * 3600 * 1000;
     const recentAlertCount = state.audit.filter(
       (e) => Date.parse(e.at) >= dayAgoMs,
     ).length;
+    // Entries are appended in order, so the later one wins a timestamp tie
+    let latestAlert: AuditEntry | null = null;
+    for (const entry of state.audit) {
+      if (!latestAlert || Date.parse(entry.at) >= Date.parse(latestAlert.at)) {
+        latestAlert = entry;
+      }
+    }
 
     // Active council run from persisted state
     const activeIds = this.council.getActiveRunIds();
@@ -299,26 +325,23 @@ export class OrchestratorRuntime {
     }
 
     return kitStatusSchema.parse({
-      revision: this.events.getRevision(),
+      revision,
       observedAt: catalog.observedAt,
-      showPill: this.settings.showPill,
       modules: {
         routerEnabled: this.settings.router.enabled,
         councilEnabled: this.settings.council.enabled,
-        promptPreset: this.settings.prompt.preset,
-        guardsEnabled: this.settings.guards.enabled,
       },
       quotaSummary,
       activeCooldowns,
       activeCouncil,
       guardSummary: {
         enabled: this.settings.guards.enabled,
-        denyRuleCount,
-        auditOnlyRuleCount,
         recentAlertCount,
+        auditTotal: state.audit.length,
+        latestAlertId: latestAlert?.id ?? null,
+        latestAlertOutcome: latestAlert?.outcome ?? null,
       },
-      pendingCleanupCount: state.cleanupQueue.length,
-      stateWarning: this.store.getWarning(),
+      stateWarning: buildStateWarning(this.store.getWarning(), state.cleanupQueue),
     });
   }
 
@@ -430,7 +453,7 @@ export class OrchestratorRuntime {
   // --- Subscription handler ---
 
   async subscribeEvents(
-    input: { workspaceId?: string; agentId?: string },
+    input: { workspaceId?: string },
     context: PluginSubscriptionContext<KitEvent>,
   ): Promise<() => void> {
     this.attachPaseo(context.paseo);
