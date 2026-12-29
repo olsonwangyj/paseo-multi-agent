@@ -2,8 +2,6 @@
 
 Encrypted, serverless multi-machine handoff for [Paseo](https://paseo.sh) conversations and Git worktrees across any number of computers (macOS, Windows, and Linux), with zero always-on server required.
 
-Full architecture specification: [docs/architecture/capsule-sync.md](../../docs/architecture/capsule-sync.md).
-
 ## Features
 
 - **Multi-host N-machine sync**: Assign any lowercase host identifier (such as `work-laptop`, `home-desktop`, or `studio-box`) to each computer. Capsule Sync automatically discovers all peer host manifests, tracks signed revision ancestry across hosts, and surfaces per-host branches if multiple machines diverge.
