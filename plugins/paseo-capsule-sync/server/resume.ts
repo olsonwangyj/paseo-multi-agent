@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
@@ -12,6 +12,7 @@ import {
   conversationCapsuleSchema,
   MAX_CONVERSATION_BYTES,
   type CapsuleManifest,
+  type CodeSnapshotMeta,
   type ConversationCapsule,
   type Digest,
   type HostId,
@@ -20,15 +21,29 @@ import {
 import type { HostSettings } from "../shared/settings";
 import { formatResumeContext } from "./context";
 import { runGit } from "./git/exec";
+import { fetchMissingBase } from "./git/fetch";
 import { restoreCodeSnapshot } from "./git/restore";
-import type { RepositoryResolver } from "./repositories";
+import {
+  META_AWAITING_FIRST_TURN,
+  META_CONTEXT_REF,
+  META_PARENT_GENERATION,
+  META_PARENT_REV,
+  META_SESSION_ID,
+  type ContextRef,
+} from "./lineage";
+import { resolveProviderModel } from "./providers";
+import type { RepositoryResolver, ResolvedRepoCandidate } from "./repositories";
 import type { AgeCipher } from "./security/age";
 import type { SecretStore } from "./security/secrets";
 import { verifyManifest } from "./security/signatures";
+import type { RevisionAncestryTracker } from "./storage/revisions";
 import type { SnapshotStore } from "./storage/store";
 
 export const RESUME_LABEL_KEY = "paseo-capsule-sync/resume";
 const INTENT_TTL_MS = 2 * 60_000;
+const MAX_REMEMBERED_OPERATIONS = 200;
+const MAX_CACHED_CONTEXTS = 50;
+const MAX_CACHED_CAPSULES = 20;
 
 export interface PendingResumeIntent {
   intentId: string;
@@ -54,16 +69,74 @@ export interface ResumeOperationResult {
   error: { code: CapsuleSyncError["code"]; retryable: boolean; message: string } | null;
 }
 
+/** Everything done before the daemon was asked to create the agent, reusable by an exact retry. */
+export interface PreparedResume {
+  requestKey: string;
+  manifest: CapsuleManifest;
+  capsule: ConversationCapsule;
+  warnings: string[];
+  context: string;
+  intent: PendingResumeIntent;
+  worktreePath: string | null;
+  restoredRepoPath: string | null;
+  restoredBranchName: string | null;
+  createOptions: Parameters<PaseoApi["agents"]["create"]>[0] | null;
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    map.delete(map.keys().next().value as K);
+  }
+}
+
 export class ResumeIntentStore {
   private readonly intents = new Map<string, PendingResumeIntent>();
   private readonly completedOps = new Map<UUID, ResumeOperationResult>();
+  private readonly preparedOps = new Map<UUID, PreparedResume>();
+  private readonly contexts = new Map<string, string>();
+  private readonly capsules = new Map<Digest, ConversationCapsule>();
 
   getCompletedOperation(operationId: UUID): ResumeOperationResult | null {
     return this.completedOps.get(operationId) ?? null;
   }
 
   recordCompletedOperation(operationId: UUID, result: ResumeOperationResult): void {
-    this.completedOps.set(operationId, result);
+    this.preparedOps.delete(operationId);
+    setBounded(this.completedOps, operationId, result, MAX_REMEMBERED_OPERATIONS);
+  }
+
+  getPreparedOperation(operationId: UUID): PreparedResume | null {
+    return this.preparedOps.get(operationId) ?? null;
+  }
+
+  recordPreparedOperation(operationId: UUID, prepared: PreparedResume): void {
+    setBounded(this.preparedOps, operationId, prepared, MAX_REMEMBERED_OPERATIONS);
+  }
+
+  discardPreparedOperation(operationId: UUID): void {
+    this.preparedOps.delete(operationId);
+  }
+
+  private contextKey(ref: ContextRef, cwd: string): string {
+    return JSON.stringify([ref.sessionId, ref.rev, ref.mode, resolve(cwd)]);
+  }
+
+  rememberContext(ref: ContextRef, cwd: string, context: string): void {
+    setBounded(this.contexts, this.contextKey(ref, cwd), context, MAX_CACHED_CONTEXTS);
+  }
+
+  rememberCapsule(rev: Digest, capsule: ConversationCapsule): void {
+    setBounded(this.capsules, rev, capsule, MAX_CACHED_CAPSULES);
+  }
+
+  getRememberedCapsule(rev: Digest): ConversationCapsule | null {
+    return this.capsules.get(rev) ?? null;
+  }
+
+  getRememberedContext(ref: ContextRef, cwd: string): string | null {
+    return this.contexts.get(this.contextKey(ref, cwd)) ?? null;
   }
 
   register(params: {
@@ -89,6 +162,13 @@ export class ResumeIntentStore {
     return intent;
   }
 
+  /** Restarts the clock on an unconsumed intent before the same create request is sent again. */
+  renew(intent: PendingResumeIntent): void {
+    if (intent.consumed) return;
+    intent.createdAtMs = Date.now();
+    this.intents.set(intent.intentId, intent);
+  }
+
   get(intentId: string): PendingResumeIntent | null {
     return this.intents.get(intentId) ?? null;
   }
@@ -99,6 +179,9 @@ export class ResumeIntentStore {
 
   clear(): void {
     this.intents.clear();
+    this.preparedOps.clear();
+    this.contexts.clear();
+    this.capsules.clear();
   }
 
   private pruneExpired(): void {
@@ -232,13 +315,15 @@ export async function loadAndDecryptRevision(params: {
   return { manifest, capsule: parsed.data };
 }
 
-export async function executeResumeTransaction(params: {
+export interface ResumeTransactionParams {
   store: SnapshotStore;
   secretStore: SecretStore;
   ageCipher: AgeCipher;
   settings: HostSettings;
   repoResolver: RepositoryResolver;
   intentStore: ResumeIntentStore;
+  /** Accepted heads used to refuse capsules older than one already seen from the same host. */
+  ancestry?: RevisionAncestryTracker;
   paseo?: PaseoApi;
   sessionId: UUID;
   rev: Digest;
@@ -250,154 +335,315 @@ export async function executeResumeTransaction(params: {
   acknowledgeWarnings: boolean;
   autoRestored?: boolean;
   intentTtlMs?: number;
-  fallbackWorkspaceCwd?: string;
   signal?: AbortSignal;
-}): Promise<ResumeOperationResult> {
+  /** Overrides the 15 s base-commit fetch budget (tests). */
+  fetchBudgetMs?: number;
+}
+
+function currentEnvironment(): {
+  currentOS: "darwin" | "win32" | "linux";
+  currentShell: "zsh" | "powershell" | "bash";
+} {
+  if (process.platform === "win32") return { currentOS: "win32", currentShell: "powershell" };
+  if (process.platform === "linux") return { currentOS: "linux", currentShell: "bash" };
+  return { currentOS: "darwin", currentShell: "zsh" };
+}
+
+export function buildResumeContext(input: {
+  capsule: ConversationCapsule;
+  settings: HostSettings;
+  cwd: string;
+  mode: ResumeMode;
+  diffStat?: string;
+}): string {
+  return formatResumeContext({
+    capsule: input.capsule,
+    currentHost: input.settings.hostId,
+    ...currentEnvironment(),
+    restoredWorkspacePath: input.cwd,
+    diffStat: input.diffStat,
+    mode: input.mode,
+    maxContextBytes: input.settings.maxContextBytes,
+  });
+}
+
+/** Resolves the destination repository from this request's own lookup, never from a cached ID. */
+async function chooseRepository(
+  params: ResumeTransactionParams,
+  code: CodeSnapshotMeta,
+): Promise<ResolvedRepoCandidate> {
+  const candidates = await params.repoResolver.findMatchingRepos(
+    code.repoId,
+    code.baseSha,
+    params.settings,
+    params.paseo,
+  );
+  if (params.selectedRepoCandidateId) {
+    const selected = candidates.find((c) => c.id === params.selectedRepoCandidateId);
+    if (!selected) {
+      throw new CapsuleSyncError(
+        "INVALID_INPUT",
+        "The selected repository does not match this capsule; refresh and choose again.",
+      );
+    }
+    return selected;
+  }
+  if (candidates.length === 0) {
+    throw new CapsuleSyncError(
+      "REPOSITORY_UNAVAILABLE",
+      "No matching local Git repository found. Map the repository in Capsule Sync settings or resume conversation-only.",
+    );
+  }
+  const ready = candidates.filter((c) => c.hasBase);
+  if (candidates.length === 1) return candidates[0];
+  if (ready.length === 1) return ready[0];
+  throw new CapsuleSyncError(
+    "INVALID_INPUT",
+    "Multiple matching local repositories found; select one explicitly.",
+  );
+}
+
+type AgentLookup = { status: "found"; agentId: string; workspaceId: string | null } | { status: "none" | "unknown" };
+
+async function findAgentForIntent(paseo: PaseoApi, intentId: string): Promise<AgentLookup> {
+  try {
+    const listed = await paseo.agents.list({
+      filter: { labels: { [RESUME_LABEL_KEY]: intentId } },
+      page: { limit: 5 },
+    });
+    const agent = listed.entries.find((e) => e.agent.labels[RESUME_LABEL_KEY] === intentId)?.agent;
+    return agent
+      ? { status: "found", agentId: agent.id, workspaceId: agent.workspaceId ?? null }
+      : { status: "none" };
+  } catch {
+    return { status: "unknown" };
+  }
+}
+
+/** True only when the daemon itself answered with a rejection; lost connections stay ambiguous. */
+function isDaemonRejection(err: unknown): boolean {
+  return err instanceof Error && err.name === "DaemonRpcError";
+}
+
+export async function executeResumeTransaction(
+  params: ResumeTransactionParams,
+): Promise<ResumeOperationResult> {
   const existing = params.intentStore.getCompletedOperation(params.operationId);
   if (existing) return existing;
 
-  const warnings: string[] = [];
+  let warnings: string[] = [];
+  const failure = (
+    error: ResumeOperationResult["error"],
+    worktreePath: string | null = null,
+  ): ResumeOperationResult => ({
+    ok: false,
+    operationId: params.operationId,
+    agentId: null,
+    workspaceId: null,
+    worktreePath,
+    delivery: "none",
+    initialPrompt: null,
+    warnings,
+    error,
+  });
 
   try {
-    const { manifest, capsule } = await loadAndDecryptRevision({
-      store: params.store,
-      secretStore: params.secretStore,
-      ageCipher: params.ageCipher,
-      settings: params.settings,
-      sessionId: params.sessionId,
-      rev: params.rev,
-      sourceHost: params.sourceHost,
-      signal: params.signal,
-    });
-
-    const interrupted =
-      capsule.lastTurn?.state === "interrupted" || capsule.lastTurn?.state === "active";
-    if (interrupted) {
-      warnings.push("Previous turn was interrupted. Prior commands and tool calls will not be replayed.");
-    }
-    if (capsule.code?.coverage === "filtered") {
-      warnings.push("Code snapshot was filtered by security rules; some files were excluded.");
-    }
-    if (capsule.codeBlockReason) {
-      warnings.push(`Code capture was blocked (${capsule.codeBlockReason}); conversation-only resume.`);
-    }
-
-    if (warnings.length > 0 && !params.acknowledgeWarnings) {
-      return {
-        ok: false,
-        operationId: params.operationId,
-        agentId: null,
-        workspaceId: null,
-        worktreePath: null,
-        delivery: "none",
-        initialPrompt: null,
-        warnings,
-        error: {
-          code: "INVALID_INPUT",
-          retryable: false,
-          message: "Acknowledge capsule warnings before resuming.",
-        },
-      };
-    }
-
-    let worktreePath: string | null = null;
-    let restoredRepoPath: string | null = null;
-    let restoredBranchName: string | null = null;
-    let agentCwd: string;
-    let diffStat = "";
-
-    const shouldRestoreCode = params.mode !== "conversation-only" && capsule.code !== null;
-    if (shouldRestoreCode && capsule.code) {
-      const candidates = await params.repoResolver.findMatchingRepos(
-        capsule.code.repoId,
-        capsule.code.baseSha,
-        params.settings,
-        params.paseo,
+    const requestKey = JSON.stringify([
+      params.sessionId,
+      params.rev,
+      params.sourceHost,
+      params.mode,
+      params.selectedRepoCandidateId ?? null,
+      params.provider ?? null,
+    ]);
+    let prepared = params.intentStore.getPreparedOperation(params.operationId);
+    if (prepared && prepared.requestKey !== requestKey) {
+      throw new CapsuleSyncError(
+        "INVALID_INPUT",
+        "This operation ID already belongs to a different resume request.",
       );
-      let chosen = params.selectedRepoCandidateId
-        ? params.repoResolver.getByCandidateId(params.selectedRepoCandidateId)
-        : null;
-      if (!chosen) {
-        if (candidates.length === 1) {
-          chosen = candidates[0];
-        } else if (candidates.length === 0) {
-          throw new CapsuleSyncError(
-            "REPOSITORY_UNAVAILABLE",
-            "No matching local Git repository found. Map the repository in Capsule Sync settings or resume conversation-only.",
-          );
-        } else {
-          throw new CapsuleSyncError(
-            "INVALID_INPUT",
-            "Multiple matching local repositories found; select one explicitly.",
-          );
-        }
-      }
+    }
 
-      let bundleBytes: Uint8Array | null = null;
-      if (manifest.bundle) {
-        const bundleObj = await params.store.getBlob("bundle", manifest.bundle.sha256, params.signal);
-        if (!bundleObj || bundleObj.body.byteLength !== manifest.bundle.bytes) {
-          throw new CapsuleSyncError("INTEGRITY", "Encrypted Git bundle missing or size mismatch.");
-        }
-        const identityBuf = await params.secretStore.read("ageIdentity");
-        try {
-          bundleBytes = await params.ageCipher.decrypt(bundleObj.body, identityBuf, {
-            signal: params.signal,
-          });
-        } finally {
-          identityBuf.fill(0);
-        }
-      }
-
-      const restoreRoot =
-        params.settings.restoreRoot.trim() || join(homedir(), ".paseo", "capsule-worktrees");
-
-      const restored = await restoreCodeSnapshot({
-        destRepoPath: chosen.localPath,
-        restoreRoot,
-        sessionId: params.mode === "fork" ? (randomUUID() as UUID) : params.sessionId,
-        revision: params.rev,
-        meta: capsule.code,
-        bundleBytes,
-        verifyRepoId: false, // Already matched by RepositoryResolver / explicit user repoRootMap
+    if (prepared) {
+      warnings = prepared.warnings;
+      params.intentStore.renew(prepared.intent);
+    } else {
+      const { manifest, capsule } = await loadAndDecryptRevision({
+        store: params.store,
+        secretStore: params.secretStore,
+        ageCipher: params.ageCipher,
+        settings: params.settings,
+        sessionId: params.sessionId,
+        rev: params.rev,
+        sourceHost: params.sourceHost,
         signal: params.signal,
       });
 
-      worktreePath = restored.worktreePath;
-      restoredRepoPath = chosen.localPath;
-      restoredBranchName = restored.branchName;
-      agentCwd = restored.workspaceCwd;
-      diffStat = restored.diffStat;
-    } else {
-      agentCwd = params.fallbackWorkspaceCwd || params.settings.restoreRoot.trim() || homedir();
+      if (params.ancestry?.isRollback(manifest)) {
+        throw new CapsuleSyncError(
+          "ROLLBACK",
+          "This capsule is older than one already accepted from the same host.",
+        );
+      }
+
+      if (capsule.lastTurn?.state === "interrupted" || capsule.lastTurn?.state === "active") {
+        warnings.push(
+          "Previous turn was interrupted. Prior commands and tool calls will not be replayed.",
+        );
+      }
+      if (capsule.code?.coverage === "filtered") {
+        warnings.push("Code snapshot was filtered by security rules; some files were excluded.");
+      }
+      if (capsule.codeBlockReason) {
+        warnings.push(
+          `Code capture was blocked (${capsule.codeBlockReason}); conversation-only resume.`,
+        );
+      }
+      if (warnings.length > 0 && !params.acknowledgeWarnings) {
+        return failure({
+          code: "INVALID_INPUT",
+          retryable: false,
+          message: "Acknowledge capsule warnings before resuming.",
+        });
+      }
+
+      // Resolve everything that can fail cheaply before a worktree exists.
+      const providerModel = params.paseo
+        ? await resolveProviderModel(
+            params.paseo,
+            params.provider ?? params.settings.resumeProvider,
+          )
+        : null;
+
+      let worktreePath: string | null = null;
+      let restoredRepoPath: string | null = null;
+      let restoredBranchName: string | null = null;
+      let agentCwd: string;
+      let diffStat = "";
+
+      if (params.mode !== "conversation-only" && capsule.code) {
+        const chosen = await chooseRepository(params, capsule.code);
+        if (
+          capsule.code.baseSha &&
+          !chosen.hasBase &&
+          !(await fetchMissingBase({
+            repoPath: chosen.localPath,
+            repoId: capsule.code.repoId,
+            baseSha: capsule.code.baseSha,
+            signal: params.signal,
+            budgetMs: params.fetchBudgetMs,
+          }))
+        ) {
+          throw new CapsuleSyncError(
+            "MISSING_BASE",
+            `Base commit ${capsule.code.baseSha.slice(0, 8)} is missing locally and could not be fetched.`,
+          );
+        }
+
+        let bundleBytes: Uint8Array | null = null;
+        if (manifest.bundle) {
+          const bundleObj = await params.store.getBlob(
+            "bundle",
+            manifest.bundle.sha256,
+            params.signal,
+          );
+          if (!bundleObj || bundleObj.body.byteLength !== manifest.bundle.bytes) {
+            throw new CapsuleSyncError(
+              "INTEGRITY",
+              "Encrypted Git bundle missing or size mismatch.",
+            );
+          }
+          const identityBuf = await params.secretStore.read("ageIdentity");
+          try {
+            bundleBytes = await params.ageCipher.decrypt(bundleObj.body, identityBuf, {
+              signal: params.signal,
+            });
+          } finally {
+            identityBuf.fill(0);
+          }
+        }
+
+        const restored = await restoreCodeSnapshot({
+          destRepoPath: chosen.localPath,
+          restoreRoot:
+            params.settings.restoreRoot.trim() || join(homedir(), ".paseo", "capsule-worktrees"),
+          sessionId: params.mode === "fork" ? (randomUUID() as UUID) : params.sessionId,
+          revision: params.rev,
+          meta: capsule.code,
+          bundleBytes,
+          verifyRepoId: !chosen.explicit,
+          signal: params.signal,
+        });
+        worktreePath = restored.worktreePath;
+        restoredRepoPath = chosen.localPath;
+        restoredBranchName = restored.branchName;
+        agentCwd = restored.workspaceCwd;
+        diffStat = restored.diffStat;
+      } else {
+        const restoreRoot = params.settings.restoreRoot.trim();
+        if (restoreRoot) await mkdir(restoreRoot, { recursive: true });
+        agentCwd = restoreRoot || homedir();
+      }
+
+      const context = buildResumeContext({
+        capsule,
+        settings: params.settings,
+        cwd: agentCwd,
+        mode: params.mode,
+        diffStat,
+      });
+      const isFork = params.mode === "fork";
+      const nextSessionId = isFork ? (randomUUID() as UUID) : params.sessionId;
+      const contextRef: ContextRef = {
+        sessionId: params.sessionId,
+        rev: params.rev,
+        sourceHost: manifest.sourceHost,
+        mode: params.mode,
+      };
+      params.intentStore.rememberContext(contextRef, agentCwd, context);
+      params.intentStore.rememberCapsule(params.rev, capsule);
+      const intent = params.intentStore.register({
+        expectedCwd: agentCwd,
+        sessionId: nextSessionId,
+        revision: params.rev,
+        context,
+        ttlMs: params.intentTtlMs,
+      });
+
+      prepared = {
+        requestKey,
+        manifest,
+        capsule,
+        warnings,
+        context,
+        intent,
+        worktreePath,
+        restoredRepoPath,
+        restoredBranchName,
+        createOptions: providerModel
+          ? {
+              idempotencyKey: `capsule-resume-${params.operationId}`,
+              cwd: agentCwd,
+              title: capsule.title,
+              config: { provider: providerModel },
+              labels: { [RESUME_LABEL_KEY]: intent.intentId },
+              metadata: {
+                [META_SESSION_ID]: nextSessionId,
+                [META_PARENT_REV]: isFork ? null : params.rev,
+                [META_PARENT_GENERATION]: isFork ? 0 : manifest.generation,
+                [META_AWAITING_FIRST_TURN]: true,
+                [META_CONTEXT_REF]: contextRef,
+              },
+            }
+          : null,
+      };
     }
 
-    const currentOS: "darwin" | "win32" | "linux" =
-      process.platform === "win32" ? "win32" : process.platform === "linux" ? "linux" : "darwin";
-    const currentShell: "zsh" | "powershell" | "bash" =
-      currentOS === "win32" ? "powershell" : currentOS === "linux" ? "bash" : "zsh";
+    const { manifest, capsule, context, intent, worktreePath } = prepared;
+    const interrupted =
+      capsule.lastTurn?.state === "interrupted" || capsule.lastTurn?.state === "active";
 
-    const context = formatResumeContext({
-      capsule,
-      currentHost: params.settings.hostId,
-      currentOS,
-      currentShell,
-      restoredWorkspacePath: agentCwd,
-      diffStat,
-      mode: params.mode,
-      maxContextBytes: params.settings.maxContextBytes,
-    });
-
-    const nextSessionId = params.mode === "fork" ? (randomUUID() as UUID) : params.sessionId;
-    const intent = params.intentStore.register({
-      expectedCwd: agentCwd,
-      sessionId: nextSessionId,
-      revision: params.rev,
-      context,
-      ttlMs: params.intentTtlMs,
-    });
-
-    if (!params.paseo) {
+    if (!params.paseo || !prepared.createOptions) {
       // Headless / test mode without Paseo daemon creates no agent, returns prepared context.
       const headlessResult: ResumeOperationResult = {
         ok: true,
@@ -414,62 +660,36 @@ export async function executeResumeTransaction(params: {
       return headlessResult;
     }
 
-    const cleanupOnCreateFailure = async () => {
-      params.intentStore.delete(intent.intentId);
-      if (worktreePath && restoredRepoPath) {
-        await runGit(["-C", restoredRepoPath, "worktree", "remove", "--force", worktreePath]).catch(
-          () => {},
-        );
-        await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
-      }
-      if (restoredBranchName && restoredRepoPath) {
-        await runGit(["-C", restoredRepoPath, "branch", "-D", restoredBranchName]).catch(() => {});
-      }
-    };
-
-    // Select an available local provider (never inherit remote provider credentials or session state).
-    let selectedProvider = params.provider ?? params.settings.resumeProvider ?? null;
-    if (!selectedProvider) {
-      try {
-        const available = await params.paseo.providers.listAvailable();
-        const ready = available.providers.find((p) => p.available === true);
-        selectedProvider = ready?.provider ?? null;
-      } catch {
-        selectedProvider = null;
-      }
-    }
-    if (!selectedProvider) {
-      await cleanupOnCreateFailure();
-      throw new CapsuleSyncError(
-        "AGENT_CREATE_FAILED",
-        "No available local provider found on this host. Configure a provider in Paseo or set resumeProvider in Capsule Sync settings.",
-      );
-    }
-
-    let createdAgent;
+    let createdAgent: { id: string; workspaceId: string | null };
     try {
-      createdAgent = await params.paseo.agents.create({
-        idempotencyKey: `capsule-resume-${params.operationId}`,
-        cwd: agentCwd,
-        title: capsule.title,
-        config: {
-          provider: selectedProvider,
-        },
-        labels: {
-          [RESUME_LABEL_KEY]: intent.intentId,
-        },
-        metadata: {
-          "capsuleSync.sessionId": nextSessionId,
-          "capsuleSync.parentRev": params.mode === "fork" ? null : params.rev,
-          "capsuleSync.parentGeneration": params.mode === "fork" ? 0 : manifest.generation,
-        },
-      });
-    } catch {
-      await cleanupOnCreateFailure();
-      throw new CapsuleSyncError(
-        "AGENT_CREATE_FAILED",
-        "Failed to create local resumed agent; restored worktree was cleaned up.",
-      );
+      const created = await params.paseo.agents.create(prepared.createOptions);
+      createdAgent = { id: created.id, workspaceId: created.workspaceId ?? null };
+    } catch (err) {
+      const lookup = await findAgentForIntent(params.paseo, intent.intentId);
+      if (lookup.status === "found") {
+        // The agent exists even though the reply was lost, so this restore did succeed.
+        createdAgent = { id: lookup.agentId, workspaceId: lookup.workspaceId };
+      } else if (lookup.status === "none" && isDaemonRejection(err)) {
+        params.intentStore.delete(intent.intentId);
+        params.intentStore.discardPreparedOperation(params.operationId);
+        await removeRestoredWorktree(prepared);
+        throw new CapsuleSyncError(
+          "AGENT_CREATE_FAILED",
+          "Failed to create local resumed agent; restored worktree was cleaned up.",
+        );
+      } else {
+        // An agent may still be starting in this worktree, so nothing is removed.
+        params.intentStore.recordPreparedOperation(params.operationId, prepared);
+        return failure(
+          {
+            code: "AGENT_CREATE_FAILED",
+            retryable: true,
+            message:
+              "Paseo did not confirm the new agent. The restored worktree was kept; try again to continue.",
+          },
+          worktreePath,
+        );
+      }
     }
 
     const excludedCount = capsule.code
@@ -559,16 +779,20 @@ export async function executeResumeTransaction(params: {
     params.intentStore.recordCompletedOperation(params.operationId, result);
     return result;
   } catch (err) {
-    return {
-      ok: false,
-      operationId: params.operationId,
-      agentId: null,
-      workspaceId: null,
-      worktreePath: null,
-      delivery: "none",
-      initialPrompt: null,
-      warnings,
-      error: toErrorPayload(err),
-    };
+    return failure(toErrorPayload(err));
+  }
+}
+
+async function removeRestoredWorktree(prepared: PreparedResume): Promise<void> {
+  const { worktreePath, restoredRepoPath, restoredBranchName } = prepared;
+  if (!restoredRepoPath) return;
+  if (worktreePath) {
+    await runGit(["-C", restoredRepoPath, "worktree", "remove", "--force", worktreePath]).catch(
+      () => {},
+    );
+    await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+  }
+  if (restoredBranchName) {
+    await runGit(["-C", restoredRepoPath, "branch", "-D", restoredBranchName]).catch(() => {});
   }
 }

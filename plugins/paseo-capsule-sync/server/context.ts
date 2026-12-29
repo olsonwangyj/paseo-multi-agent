@@ -87,6 +87,49 @@ export interface ExtractConversationInput {
   interrupted: boolean;
   code: CodeSnapshotMeta | null;
   codeBlockReason: CodeBlockReason | null;
+  /** Capsule this agent was restored from; its history is carried forward within the same bounds. */
+  inherited?: ConversationCapsule | null;
+}
+
+const MAX_RECENT_ENTRIES = 24;
+const MAX_SUMMARY_BYTES = 4_096;
+const EARLIER_CONTEXT_HEADING = "Earlier context:";
+const MAX_EARLIER_HOPS = 4;
+const MAX_EARLIER_HOP_BYTES = 420;
+
+function toSingleLine(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Condenses the restored-from capsule, and the hops it already carried, into one line per hop.
+ * The first hop (the original goal) and the most recent ones survive when there are too many.
+ */
+function buildEarlierContext(inherited: ConversationCapsule | null | undefined): string {
+  if (!inherited) return "";
+  const marker = `\n${EARLIER_CONTEXT_HEADING}\n`;
+  const markerAt = inherited.summary.lastIndexOf(marker);
+  const olderHops =
+    markerAt === -1
+      ? []
+      : inherited.summary
+          .slice(markerAt + marker.length)
+          .split("\n")
+          .filter((line) => line.startsWith("- "));
+
+  const lastResponse = [...inherited.recentEntries].reverse().find((e) => e.role === "assistant");
+  const parts = [`Request: ${truncateUtf8(toSingleLine(inherited.objective), 170, "...")}`];
+  if (lastResponse) {
+    parts.push(`Response: ${truncateUtf8(toSingleLine(lastResponse.text), 170, "...")}`);
+  }
+  const label = `[${inherited.sourceHost} ${inherited.capturedAt.slice(0, 10)}]`;
+  const hops = [
+    ...olderHops,
+    truncateUtf8(`- ${label} ${parts.join(" | ")}`, MAX_EARLIER_HOP_BYTES, "..."),
+  ];
+  const kept =
+    hops.length > MAX_EARLIER_HOPS ? [hops[0], ...hops.slice(-(MAX_EARLIER_HOPS - 1))] : hops;
+  return `${marker}${kept.map((hop) => truncateUtf8(hop, MAX_EARLIER_HOP_BYTES, "...")).join("\n")}`;
 }
 
 function normalizeTimestamp(ts?: string, fallback?: string): Timestamp {
@@ -117,6 +160,7 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
   const toolOutcomes: string[] = [];
   const turnIdsSeen = new Set<string>();
   let lastTurnId: string | null = input.activeTurnId;
+  let sawTodoList = false;
 
   for (let i = 0; i < input.timelineEntries.length; i += 1) {
     const entry = input.timelineEntries[i];
@@ -151,6 +195,7 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
         at: normalizeTimestamp(entry.timestamp, input.capturedAt),
       });
     } else if (item.type === "todo" && Array.isArray(item.items)) {
+      sawTodoList = true;
       for (const task of item.items) {
         if (task.status === "completed" || task.status === "done") continue;
         const label = sanitize(task.content ?? task.text ?? "");
@@ -168,8 +213,8 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
     }
   }
 
-  // Keep only the 24 most recent conversation entries.
-  const boundedEntries = recentEntries.slice(-24);
+  const inherited = input.inherited ?? null;
+  const boundedEntries = recentEntries.slice(-MAX_RECENT_ENTRIES);
 
   const firstUser = boundedEntries.find((e) => e.role === "user");
   const latestUser = [...boundedEntries].reverse().find((e) => e.role === "user");
@@ -179,10 +224,10 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
     ? sanitize(input.agentTitle)
     : firstUser
       ? firstUser.text.split(/\r?\n/)[0]
-      : "Continued Paseo session";
+      : inherited?.title || "Continued Paseo session";
   const title = truncateUtf8(rawTitle || "Continued Paseo session", 160);
 
-  const rawObjective = latestUser?.text ?? firstUser?.text ?? title;
+  const rawObjective = latestUser?.text ?? firstUser?.text ?? (inherited?.objective || title);
   const objective = truncateUtf8(rawObjective, 2_048, "...");
 
   const summaryParts: string[] = [];
@@ -196,7 +241,13 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
   if (toolOutcomes.length > 0) {
     summaryParts.push(`Recent tool outcomes: ${toolOutcomes.join(", ")}`);
   }
-  const summary = truncateUtf8(summaryParts.join("\n"), 4_096, "...");
+  const earlierContext = buildEarlierContext(inherited);
+  const summary =
+    truncateUtf8(
+      summaryParts.join("\n"),
+      MAX_SUMMARY_BYTES - utf8ByteLength(earlierContext),
+      "...",
+    ) + earlierContext;
 
   const lastTurn = lastTurnId
     ? {
@@ -210,7 +261,12 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
     : null;
 
   // Trim oldest entries if total serialized capsule exceeds 128 KiB.
-  let finalEntries = [...boundedEntries];
+  // Entries inherited from the previous hop only fill the space this agent's own turns leave.
+  const inheritedSlots = MAX_RECENT_ENTRIES - boundedEntries.length;
+  let finalEntries = [
+    ...(inherited && inheritedSlots > 0 ? inherited.recentEntries.slice(-inheritedSlots) : []),
+    ...boundedEntries,
+  ];
   const makeCandidate = (entries: ConversationEntry[]): ConversationCapsule => ({
     version: 1,
     sessionId: input.sessionId,
@@ -223,11 +279,11 @@ export function buildConversationCapsule(input: ExtractConversationInput): Conve
     objective,
     summary,
     recentEntries: entries,
-    pendingItems: pendingItems.slice(0, 16),
+    pendingItems: (sawTodoList || !inherited ? pendingItems : inherited.pendingItems).slice(0, 16),
     lastTurn,
     code: input.code,
     codeBlockReason: input.codeBlockReason,
-    redactionCount: totalRedactions,
+    redactionCount: totalRedactions + (inherited?.redactionCount ?? 0),
   });
 
   let candidate = makeCandidate(finalEntries);

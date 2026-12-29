@@ -1,8 +1,4 @@
-import {
-  type PluginSurfaceProps,
-  useRpc,
-  useSettings,
-} from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
   copyText,
   Loading,
@@ -10,7 +6,6 @@ import {
   SettingsAction,
   SettingsCard,
   SettingsInput,
-  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
@@ -19,12 +14,7 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import {
-  retryCapsuleRpc,
-  secretsStatusRpc,
-  statusCapsuleRpc,
-  validateCapsuleRpc,
-} from "../shared/rpc";
+import { statusCapsuleRpc, validateCapsuleRpc, type SecretsReadiness } from "../shared/rpc";
 import { hostIdSchema } from "../shared/schemas";
 import {
   hostSettingsSchema,
@@ -32,24 +22,42 @@ import {
   trustedSigningKeysSchema,
   type HostSettings,
 } from "../shared/settings";
+import { ActionButton } from "./controls";
 
-export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
+const SECRET_LABEL: Record<SecretsReadiness["missingSecrets"][number], string> = {
+  accessKeyId: "R2 access key ID",
+  secretAccessKey: "R2 secret access key",
+  ageIdentity: "age identity",
+  manifestSigningKey: "signing key",
+};
+
+function secretsLabel(secrets: SecretsReadiness | undefined, failed: boolean): string {
+  if (!secrets) return failed ? "Secrets: status unavailable" : "Secrets: checking...";
+  if (secrets.storeKind === "unsupported") return "Secrets: no supported secret store on this OS";
+  if (secrets.ready) return "Secrets: ready";
+  return `Secrets missing: ${secrets.missingSecrets.map((name) => SECRET_LABEL[name]).join(", ")}`;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const value = JSON.parse(text) as unknown;
+    return typeof value === "object" && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function CapsuleSettingsScreen({ theme, layout, host }: PluginSurfaceProps) {
   const settings = useSettings(settingsDef);
   const toast = useToast();
   const queryClient = useQueryClient();
-
-  const fetchSecrets = useRpc(secretsStatusRpc);
   const runValidate = useRpc(validateCapsuleRpc);
   const fetchStatus = useRpc(statusCapsuleRpc);
-  const retryQueue = useRpc(retryCapsuleRpc);
-
-  const secretsQuery = useQuery({
-    queryKey: ["paseo-capsule-sync", "secrets"],
-    queryFn: () => fetchSecrets({}),
-  });
 
   const statusQuery = useQuery({
-    queryKey: ["paseo-capsule-sync", "status"],
+    queryKey: ["paseo-capsule-sync", "status", host.id],
     queryFn: () => fetchStatus({}),
   });
 
@@ -59,441 +67,292 @@ export function CapsuleSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [trustedKeysError, setTrustedKeysError] = useState<string | null>(null);
   const [repoMapJson, setRepoMapJson] = useState("{}");
   const [repoMapError, setRepoMapError] = useState<string | null>(null);
-  const [validationResults, setValidationResults] = useState<
-    { name: string; ok: boolean; detail: string }[] | null
-  >(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
+  const revision = settings.status === "ready" ? settings.revision : null;
   useEffect(() => {
-    if (settings.status === "ready") {
-      setDraft(settings.values);
-      setHostIdError(null);
-      setTrustedKeysJson(JSON.stringify(settings.values.trustedSigningKeys, null, 2));
-      setTrustedKeysError(null);
-      setRepoMapJson(JSON.stringify(settings.values.repoRootMap, null, 2));
-      setRepoMapError(null);
-    }
-  }, [settings.status, settings.status === "ready" ? settings.revision : null]);
+    if (settings.status !== "ready") return;
+    setDraft(settings.values);
+    setHostIdError(null);
+    setTrustedKeysJson(JSON.stringify(settings.values.trustedSigningKeys));
+    setTrustedKeysError(null);
+    setRepoMapJson(JSON.stringify(settings.values.repoRootMap));
+    setRepoMapError(null);
+  }, [settings.status, revision]);
 
   const validateMutation = useMutation({
     mutationFn: () => runValidate({}),
     onSuccess: (res) => {
-      setValidationResults(res.checks);
-      toast.show(res.ok ? "All environment checks passed." : "Some checks need attention.", {
-        variant: res.ok ? "success" : "warning",
-      });
+      if (res.ok) toast.show("All checks passed.", { variant: "success" });
+      void statusQuery.refetch();
     },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Validation failed.");
-    },
-  });
-
-  const retryMutation = useMutation({
-    mutationFn: () => retryQueue({}),
-    onSuccess: (res) => {
-      toast.show(`Published ${res.published}, remaining ${res.remaining}.`, {
-        variant: res.remaining === 0 ? "success" : "info",
-      });
-      void queryClient.invalidateQueries({ queryKey: ["paseo-capsule-sync"] });
-    },
-    onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Retry failed.");
-    },
+    onError: (err) => toast.error(err instanceof Error ? err.message : "Validation failed."),
   });
 
   const padding = layout.compact ? 12 : 24;
-  const baseFont = theme.fontSize?.base ?? 14;
   const smallFont = theme.fontSize?.sm ?? 12;
+  const errorText = { color: theme.colors.statusDanger, fontSize: smallFont };
 
   // Check error / invalid states BEFORE `!draft` so broken settings never hang on <Loading />.
   if (settings.status === "error" || settings.status === "invalid") {
     return (
-      <View
-        style={{
-          flex: 1,
-          padding,
-          backgroundColor: theme.colors.surface0,
-          gap: 12,
-        }}
-      >
-        <Text style={{ color: theme.colors.statusDanger, fontSize: baseFont, fontWeight: "600" }}>
+      <View style={{ flex: 1, padding, backgroundColor: theme.colors.surface0, gap: 12 }}>
+        <Text style={errorText}>
           Settings {settings.status}: {settings.error}
         </Text>
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void settings.reload()}
-            style={{
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-              borderRadius: 6,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smallFont }}>
-              Reload settings
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
+          <ActionButton label="Reload" onPress={() => void settings.reload()} theme={theme} />
+          <ActionButton
+            label="Reset to defaults"
+            tone="danger"
+            onPress={() =>
               void settings.reset().then((ok) => {
-                if (ok) {
-                  toast.show("Settings reset to defaults.", { variant: "success" });
-                } else {
-                  toast.error("Unable to reset settings.");
-                }
-              });
-            }}
-            style={{
-              paddingHorizontal: 12,
-              paddingVertical: 8,
-              borderRadius: 6,
-              backgroundColor: theme.colors.statusDanger,
-            }}
-          >
-            <Text style={{ color: theme.colors.accentForeground, fontSize: smallFont, fontWeight: "600" }}>
-              Reset to defaults
-            </Text>
-          </Pressable>
+                if (ok) toast.show("Settings reset to defaults.", { variant: "success" });
+                else toast.error("Unable to reset settings.");
+              })
+            }
+            theme={theme}
+          />
         </View>
       </View>
     );
   }
 
-  if (settings.status === "loading" || !draft) {
-    return <Loading />;
-  }
+  if (settings.status === "loading" || !draft) return <Loading />;
 
-  const commitDraft = async (next: HostSettings) => {
-    const parsed = hostSettingsSchema.safeParse(next);
+  const update = (patch: Partial<HostSettings>) =>
+    setDraft((current) => (current ? { ...current, ...patch } : current));
+
+  const handleSave = async () => {
+    const hostId = hostIdSchema.safeParse(draft.hostId);
+    const keysObject = parseJsonObject(trustedKeysJson);
+    const trustedKeys = keysObject ? trustedSigningKeysSchema.safeParse(keysObject) : null;
+    const repoRootMap = parseJsonObject(repoMapJson);
+
+    setHostIdError(hostId.success ? null : (hostId.error.issues[0]?.message ?? "Invalid host ID."));
+    setTrustedKeysError(
+      !trustedKeys
+        ? "Must be a JSON object."
+        : trustedKeys.success
+          ? null
+          : (trustedKeys.error.issues[0]?.message ?? "Invalid signing key."),
+    );
+    setRepoMapError(repoRootMap ? null : "Must be a JSON object.");
+    if (!repoRootMap) setAdvancedOpen(true);
+    if (!hostId.success || !trustedKeys?.success || !repoRootMap) return;
+
+    const parsed = hostSettingsSchema.safeParse({
+      ...draft,
+      hostId: hostId.data,
+      trustedSigningKeys: trustedKeys.data,
+      repoRootMap,
+      r2Region: draft.r2Region.trim() || "auto",
+      resumeProvider: draft.resumeProvider?.trim() || null,
+    });
     if (!parsed.success) {
-      toast.error(parsed.error.issues[0]?.message ?? "Invalid settings value.");
+      const issue = parsed.error.issues[0];
+      if (issue?.path[0] === "repoRootMap") {
+        setRepoMapError(issue.message);
+        setAdvancedOpen(true);
+      }
+      toast.error(issue?.message ?? "Invalid settings value.");
       return;
     }
-    const ok = await settings.save(parsed.data, settings.revision);
-    if (ok) {
+    if (await settings.save(parsed.data, settings.revision)) {
       toast.show("Settings saved.", { variant: "success" });
       void queryClient.invalidateQueries({ queryKey: ["paseo-capsule-sync"] });
     } else {
-      toast.error(
-        settings.saveError ?? "Failed to save settings (possible revision conflict; reload and retry).",
-      );
+      toast.error("Settings were not saved.");
     }
   };
 
-  const handleSaveAll = async () => {
-    const parsedHostId = hostIdSchema.safeParse(draft.hostId);
-    if (!parsedHostId.success) {
-      setHostIdError(parsedHostId.error.issues[0]?.message ?? "Invalid host identity.");
-      return;
-    }
-    setHostIdError(null);
-
-    let parsedTrustedKeys = draft.trustedSigningKeys;
-    try {
-      const candidate = JSON.parse(trustedKeysJson) as unknown;
-      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
-        setTrustedKeysError('Must be a JSON object mapping "<host-id>" to base64url Ed25519 public key.');
-        return;
-      }
-      const validatedKeys = trustedSigningKeysSchema.safeParse(candidate);
-      if (!validatedKeys.success) {
-        setTrustedKeysError(validatedKeys.error.issues[0]?.message ?? "Invalid trusted signing keys.");
-        return;
-      }
-      parsedTrustedKeys = validatedKeys.data;
-      setTrustedKeysError(null);
-    } catch {
-      setTrustedKeysError("Invalid JSON syntax.");
-      return;
-    }
-
-    let parsedMap = draft.repoRootMap;
-    try {
-      const candidate = JSON.parse(repoMapJson) as unknown;
-      if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
-        setRepoMapError("Must be a JSON object mapping 64-char repoId to local path.");
-        return;
-      }
-      parsedMap = candidate as Record<string, string>;
-      setRepoMapError(null);
-    } catch {
-      setRepoMapError("Invalid JSON syntax.");
-      return;
-    }
-
-    await commitDraft({
-      ...draft,
-      hostId: parsedHostId.data,
-      trustedSigningKeys: parsedTrustedKeys,
-      repoRootMap: parsedMap,
-    });
-  };
-
-  const secrets = secretsQuery.data;
-  const status = statusQuery.data;
+  const secrets = statusQuery.data?.secrets;
+  const signingPublicKey = secrets?.signingPublicKey ?? null;
+  const failedChecks = validateMutation.data?.checks.filter((check) => !check.ok) ?? [];
+  const isR2 = draft.backend === "r2";
 
   return (
     <ScrollView
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{ padding, gap: 20 }}
     >
-      <SettingsSection title="Host & Sync">
-        <SettingsCard>
-          <SettingsSwitch
-            label="Enable Capsule Sync"
-            hint="Automatically capture encrypted checkpoints during turns and on close."
-            value={draft.enabled}
-            onValueChange={(enabled) => setDraft({ ...draft, enabled })}
-          />
-          <SettingsInput
-            label="Host identity"
-            hint="Unique lowercase identifier for this computer (for example, laptop or desktop)."
-            initialValue={draft.hostId}
-            placeholder="work-laptop"
-            error={hostIdError}
-            onChangeText={(hostId) => {
-              setHostIdError(null);
-              setDraft({ ...draft, hostId });
-            }}
-          />
-          <SettingsSelect
-            label="Storage backend"
-            hint="Cloudflare R2 is recommended for serverless multi-host sync."
-            value={draft.backend}
-            options={[
-              { label: "Cloudflare R2 / S3", value: "r2" },
-              { label: "Local directory", value: "local-dir" },
-            ]}
-            onValueChange={(backend) => setDraft({ ...draft, backend })}
-          />
-          <SettingsSwitch
-            label="Capture Git code snapshots"
-            hint="Use isolated shadow index to capture unpushed commits, staged, and unstaged edits."
-            value={draft.captureCode}
-            onValueChange={(captureCode) => setDraft({ ...draft, captureCode })}
-          />
-          <SettingsSwitch
-            label="Include permitted untracked files"
-            hint="Non-ignored untracked files passing the denylist and secret scanner."
-            value={draft.captureUntracked}
-            onValueChange={(captureUntracked) => setDraft({ ...draft, captureUntracked })}
-          />
-          <SettingsSwitch
-            label="Auto-restore peer capsules on wake"
-            hint="Pre-restore unseen peer checkpoints into a fresh worktree and standby idle agent (no automatic LLM inference)."
-            value={draft.autoRestoreOnWake}
-            onValueChange={(autoRestoreOnWake) => setDraft({ ...draft, autoRestoreOnWake })}
-          />
-          <SettingsSwitch
-            label="Notify on peer capsules"
-            hint="Send native Paseo notifications when a peer capsule is auto-restored, available, unmapped, or diverged."
-            value={draft.notifyOnPeerCapsule}
-            onValueChange={(notifyOnPeerCapsule) => setDraft({ ...draft, notifyOnPeerCapsule })}
-          />
-          <SettingsInput
-            label="Peer poll interval (seconds)"
-            hint="Background interval for checking remote peer manifests (30-3600 seconds)."
-            initialValue={String(draft.peerPollIntervalSec)}
-            onChangeText={(val) => {
-              const n = Number.parseInt(val, 10);
-              if (Number.isFinite(n)) setDraft({ ...draft, peerPollIntervalSec: n });
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="Storage Endpoint (Non-Secret)">
-        <SettingsCard>
-          {draft.backend === "r2" ? (
-            <>
-              <SettingsInput
-                label="R2 Endpoint URL"
-                hint="HTTPS endpoint without credentials (e.g. https://<account>.r2.cloudflarestorage.com)."
-                initialValue={draft.r2Endpoint}
-                placeholder="https://<account-id>.r2.cloudflarestorage.com"
-                onChangeText={(r2Endpoint) => setDraft({ ...draft, r2Endpoint })}
-              />
-              <SettingsInput
-                label="R2 Bucket"
-                initialValue={draft.r2Bucket}
-                placeholder="paseo-capsules"
-                onChangeText={(r2Bucket) => setDraft({ ...draft, r2Bucket })}
-              />
-              <SettingsInput
-                label="R2 Region"
-                initialValue={draft.r2Region}
-                placeholder="auto"
-                onChangeText={(r2Region) => setDraft({ ...draft, r2Region })}
-              />
-              <SettingsInput
-                label="Object Prefix"
-                initialValue={draft.r2Prefix}
-                placeholder="paseo-capsule-sync/v1"
-                onChangeText={(r2Prefix) => setDraft({ ...draft, r2Prefix })}
-              />
-            </>
-          ) : (
+      {/* Inputs are uncontrolled, so a newly loaded revision has to remount them. */}
+      <View key={revision} style={{ gap: 20 }}>
+        <SettingsSection title="Capsule Sync">
+          <SettingsCard>
+            <SettingsSwitch
+              label="Enable Capsule Sync"
+              value={draft.enabled}
+              onValueChange={(enabled) => update({ enabled })}
+            />
             <SettingsInput
-              label="Local directory path"
-              hint="Directory used for encrypted capsule blobs, revisions, and manifests."
-              initialValue={draft.localDirPath}
-              placeholder="/path/to/capsule-store"
-              onChangeText={(localDirPath) => setDraft({ ...draft, localDirPath })}
+              label="Host ID"
+              initialValue={draft.hostId}
+              placeholder="work-laptop"
+              error={hostIdError}
+              onChangeText={(hostId) => update({ hostId })}
             />
-          )}
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="Public Encryption & Trust Keys">
-        <SettingsCard>
-          <SettingsInput
-            label="age Public Key (Recipient)"
-            hint="Shared age1... public key used to encrypt all outgoing capsules."
-            initialValue={draft.agePublicKey}
-            placeholder="age1..."
-            onChangeText={(agePublicKey) => setDraft({ ...draft, agePublicKey })}
-          />
-          <SettingsInput
-            label="Trusted host signing keys (JSON)"
-            hint='JSON map of "<host-id>": "<base64url-ed25519-public-key>" for every computer sharing this bucket.'
-            initialValue={trustedKeysJson}
-            placeholder='{ "work-laptop": "...", "home-desktop": "..." }'
-            error={trustedKeysError}
-            onChangeText={(value) => {
-              setTrustedKeysError(null);
-              setTrustedKeysJson(value);
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="Worktrees, Budgets & Repo Map">
-        <SettingsCard>
-          <SettingsInput
-            label="Restore worktree root"
-            hint="Directory outside existing checkouts where fresh worktrees are created."
-            initialValue={draft.restoreRoot}
-            placeholder="~/.paseo/capsule-worktrees"
-            onChangeText={(restoreRoot) => setDraft({ ...draft, restoreRoot })}
-          />
-          <SettingsInput
-            label="Active capture interval (seconds)"
-            initialValue={String(draft.activeIntervalSec)}
-            onChangeText={(val) => {
-              const n = Number.parseInt(val, 10);
-              if (Number.isFinite(n)) setDraft({ ...draft, activeIntervalSec: n });
-            }}
-          />
-          <SettingsInput
-            label="Max daily PUTs"
-            initialValue={String(draft.maxDailyPuts)}
-            onChangeText={(val) => {
-              const n = Number.parseInt(val, 10);
-              if (Number.isFinite(n)) setDraft({ ...draft, maxDailyPuts: n });
-            }}
-          />
-          <SettingsInput
-            label="Max encrypted blob size (bytes)"
-            hint="Hard ceiling is 10,000,000 bytes (10 MB)."
-            initialValue={String(draft.maxBlobBytes)}
-            onChangeText={(val) => {
-              const n = Number.parseInt(val, 10);
-              if (Number.isFinite(n)) setDraft({ ...draft, maxBlobBytes: n });
-            }}
-          />
-          <SettingsInput
-            label="Repository root map (JSON)"
-            hint='Optional explicit mapping: { "<repoId-sha256>": "/local/repo/path" }.'
-            initialValue={repoMapJson}
-            error={repoMapError}
-            onChangeText={setRepoMapJson}
-          />
-          <SettingsAction
-            label="Save host configuration"
-            hint={settings.saveError ?? "Persists non-secret settings to this host."}
-            actionLabel={settings.saving ? "Saving..." : "Save settings"}
-            disabled={settings.saving}
-            onPress={() => void handleSaveAll()}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="OS Native Secret Store (Local Provisioning Only)">
-        <SettingsCard>
-          <SettingsRow
-            label="Native secret store readiness"
-            hint={
-              secrets
-                ? `${secrets.storeKind} · R2 ID: ${secrets.accessKeyId ? "set" : "missing"} · R2 Secret: ${secrets.secretAccessKey ? "set" : "missing"} · age Identity: ${secrets.ageIdentity ? "set" : "missing"} · Signing Key: ${secrets.manifestSigningKey ? "set" : "missing"}`
-                : "Loading secret store status..."
-            }
-          />
-          {secrets?.signingPublicKey ? (
+            <SettingsSelect
+              label="Storage"
+              value={draft.backend}
+              options={[
+                { label: "Cloudflare R2", value: "r2" },
+                { label: "Local directory", value: "local-dir" },
+              ]}
+              onValueChange={(backend) => update({ backend })}
+            />
+            {isR2 ? (
+              <>
+                <SettingsInput
+                  label="Endpoint"
+                  initialValue={draft.r2Endpoint}
+                  placeholder="https://<account-id>.r2.cloudflarestorage.com"
+                  onChangeText={(r2Endpoint) => update({ r2Endpoint })}
+                />
+                <SettingsInput
+                  label="Bucket"
+                  initialValue={draft.r2Bucket}
+                  placeholder="paseo-capsules"
+                  onChangeText={(r2Bucket) => update({ r2Bucket })}
+                />
+              </>
+            ) : (
+              <SettingsInput
+                label="Local path"
+                initialValue={draft.localDirPath}
+                placeholder="/path/to/capsule-store"
+                onChangeText={(localDirPath) => update({ localDirPath })}
+              />
+            )}
+            <SettingsInput
+              label="age public key"
+              initialValue={draft.agePublicKey}
+              placeholder="age1..."
+              onChangeText={(value) => update({ agePublicKey: value.trim() })}
+            />
+            <SettingsInput
+              label="Trusted signing keys (JSON)"
+              initialValue={trustedKeysJson}
+              placeholder='{ "work-laptop": "...", "home-desktop": "..." }'
+              error={trustedKeysError}
+              onChangeText={setTrustedKeysJson}
+            />
             <SettingsAction
-              label={`Host signing public key (${secrets.signingKeyFingerprint})`}
-              hint="Copy this public key into Trusted host signing keys under this host ID on your other computers."
-              actionLabel="Copy public key"
-              onPress={() => {
-                void copyText(secrets.signingPublicKey!).then(() =>
-                  toast.show("Copied host signing public key.", { variant: "success" }),
-                );
-              }}
+              label={secretsLabel(secrets, statusQuery.isError)}
+              hint={secrets && !secrets.ready ? "Run npm run setup in the plugin folder." : undefined}
+              actionLabel={validateMutation.isPending ? "Checking..." : "Validate"}
+              disabled={validateMutation.isPending}
+              onPress={() => validateMutation.mutate()}
             />
-          ) : null}
-          <SettingsRow
-            label="How to provision or rotate credentials"
-            hint="For security, R2 keys, age private identities, and Ed25519 private signing keys are never accepted over client RPCs or stored in host JSON. Run `npm run setup` locally in the plugin directory on this machine (or `npm run setup -- --status` to inspect presence) to write directly into Windows DPAPI or macOS Keychain."
-          />
-          <SettingsAction
-            label="Refresh secret store status"
-            actionLabel="Refresh"
-            onPress={() => void secretsQuery.refetch()}
-          />
-        </SettingsCard>
-      </SettingsSection>
+            {signingPublicKey ? (
+              <SettingsAction
+                label={`This host's signing key: ${secrets?.signingKeyFingerprint}`}
+                actionLabel="Copy public key"
+                onPress={() =>
+                  void copyText(signingPublicKey).then(
+                    () => toast.show("Copied signing public key.", { variant: "success" }),
+                    () => toast.error("Unable to copy the key."),
+                  )
+                }
+              />
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
 
-      <SettingsSection title="Diagnostics & Upload Queue">
-        <SettingsCard>
-          <SettingsRow
-            label="Queue & budget status"
-            hint={
-              status
-                ? `Pending: ${status.queueDepth} · PUTs today: ${status.putsToday}/${status.maxDailyPuts} · Circuit: ${status.circuitState}`
-                : "Loading..."
-            }
-          />
-          <SettingsAction
-            label="Retry pending uploads"
-            actionLabel={retryMutation.isPending ? "Retrying..." : "Retry now"}
-            disabled={retryMutation.isPending}
-            onPress={() => retryMutation.mutate()}
-          />
-          <SettingsAction
-            label="Validate Git, age, secrets & storage"
-            actionLabel={validateMutation.isPending ? "Checking..." : "Run checks"}
-            disabled={validateMutation.isPending}
-            onPress={() => validateMutation.mutate()}
-          />
-          {validationResults ? (
-            <View style={{ padding: 12, gap: 6 }}>
-              {validationResults.map((check) => (
-                <Text
-                  key={check.name}
-                  style={{
-                    color: check.ok ? theme.colors.statusSuccess : theme.colors.statusDanger,
-                    fontSize: smallFont,
-                  }}
-                >
-                  [{check.ok ? "OK" : "FAIL"}] {check.name}: {check.detail}
-                </Text>
-              ))}
-            </View>
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
+        {failedChecks.length > 0 ? (
+          <View style={{ gap: 4 }}>
+            {failedChecks.map((check) => (
+              <Text key={check.name} style={errorText}>
+                [FAIL] {check.name}: {check.detail}
+              </Text>
+            ))}
+          </View>
+        ) : null}
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: advancedOpen }}
+          onPress={() => setAdvancedOpen((open) => !open)}
+          style={{ paddingVertical: 4 }}
+        >
+          <Text
+            style={{ color: theme.colors.foreground, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600" }}
+          >
+            {advancedOpen ? "\u25be" : "\u25b8"} Advanced
+          </Text>
+        </Pressable>
+
+        {advancedOpen ? (
+          <SettingsCard>
+            {isR2 ? (
+              <>
+                <SettingsInput
+                  label="R2 region"
+                  initialValue={draft.r2Region}
+                  placeholder="auto"
+                  onChangeText={(r2Region) => update({ r2Region })}
+                />
+                <SettingsInput
+                  label="Object prefix"
+                  initialValue={draft.r2Prefix}
+                  placeholder="paseo-capsule-sync/v1"
+                  onChangeText={(r2Prefix) => update({ r2Prefix })}
+                />
+              </>
+            ) : null}
+            <SettingsSwitch
+              label="Capture code"
+              value={draft.captureCode}
+              onValueChange={(captureCode) => update({ captureCode })}
+            />
+            <SettingsSwitch
+              label="Include untracked files"
+              value={draft.captureUntracked}
+              onValueChange={(captureUntracked) => update({ captureUntracked })}
+            />
+            <SettingsSwitch
+              label="Continue automatically when a host goes offline"
+              value={draft.autoRestoreOnWake}
+              onValueChange={(autoRestoreOnWake) => update({ autoRestoreOnWake })}
+            />
+            <SettingsSwitch
+              label="Notifications"
+              value={draft.notifyOnPeerCapsule}
+              onValueChange={(notifyOnPeerCapsule) => update({ notifyOnPeerCapsule })}
+            />
+            <SettingsInput
+              label="Worktree folder"
+              initialValue={draft.restoreRoot}
+              placeholder="Default: .paseo/capsule-worktrees in your home folder"
+              onChangeText={(restoreRoot) => update({ restoreRoot })}
+            />
+            <SettingsInput
+              label="Repository map (JSON)"
+              initialValue={repoMapJson}
+              placeholder='{ "<repo-id>": "/path/to/repo" }'
+              error={repoMapError}
+              onChangeText={setRepoMapJson}
+            />
+            <SettingsInput
+              label="Resume provider"
+              initialValue={draft.resumeProvider ?? ""}
+              placeholder="provider or provider/model"
+              onChangeText={(resumeProvider) => update({ resumeProvider })}
+            />
+          </SettingsCard>
+        ) : null}
+      </View>
+
+      {settings.saveError ? <Text style={errorText}>{settings.saveError}</Text> : null}
+      <View style={{ flexDirection: "row" }}>
+        <ActionButton
+          label={settings.saving ? "Saving..." : "Save"}
+          disabled={settings.saving}
+          onPress={() => void handleSave()}
+          theme={theme}
+          tone="primary"
+        />
+      </View>
     </ScrollView>
   );
 }

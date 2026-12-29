@@ -1,4 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
+import { KeyedMutex } from "./mutex";
 
 export interface CaptureSchedulerOptions {
   activeIntervalMs: number;
@@ -30,7 +31,7 @@ export class CaptureScheduler {
   private readonly onTrigger: CaptureSchedulerOptions["onTrigger"];
   private readonly enableFsWatch: boolean;
   private readonly sessions = new Map<string, SessionSchedule>();
-  private readonly worktreeMutexes = new Map<string, Promise<void>>();
+  private readonly worktreeLocks = new KeyedMutex();
   private disposed = false;
 
   constructor(options: CaptureSchedulerOptions) {
@@ -49,22 +50,7 @@ export class CaptureScheduler {
    * Serializes Git capture operations per physical worktree path.
    */
   async withWorktreeLock<T>(worktreePath: string, fn: () => Promise<T>): Promise<T> {
-    const key = worktreePath.toLowerCase();
-    const prev = this.worktreeMutexes.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((r) => {
-      release = r;
-    });
-    this.worktreeMutexes.set(key, next);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (this.worktreeMutexes.get(key) === next) {
-        this.worktreeMutexes.delete(key);
-      }
-    }
+    return this.worktreeLocks.run(worktreePath.toLowerCase(), fn);
   }
 
   private getOrCreate(sessionKey: string, worktreePath: string | null): SessionSchedule {

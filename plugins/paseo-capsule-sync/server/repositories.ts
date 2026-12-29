@@ -1,27 +1,24 @@
 import { resolve } from "node:path";
 import type { PaseoApi } from "@getpaseo/client";
+import { truncateUtf8 } from "../shared/canonical";
 import type { RepoCandidate } from "../shared/rpc";
 import type { Digest, GitOid } from "../shared/schemas";
 import type { HostSettings } from "../shared/settings";
-import { runGit } from "./git/exec";
-import { resolveRepoIdentity } from "./git/inspect";
+import { hasCommit, resolveRepoIdentity } from "./git/inspect";
 import { sha256Hex } from "./security/signatures";
 
 export interface ResolvedRepoCandidate extends RepoCandidate {
   localPath: string;
+  /** Chosen by the user through `repoRootMap`, so its own identity is allowed to differ. */
+  explicit: boolean;
 }
 
 export class RepositoryResolver {
-  private readonly candidatePaths = new Map<string, ResolvedRepoCandidate>();
-
-  getByCandidateId(candidateId: string): ResolvedRepoCandidate | null {
-    return this.candidatePaths.get(candidateId) ?? null;
-  }
-
   /**
    * Resolves local destination repositories matching `targetRepoId` strictly by verified
    * repository identity (explicit `repoRootMap`, then Paseo projects and workspaces).
-   * Never guesses based on folder name alone.
+   * Never guesses based on folder name alone, and never uses the network: `capsules.inspect`
+   * calls this too.
    */
   async findMatchingRepos(
     targetRepoId: Digest,
@@ -40,22 +37,14 @@ export class RepositoryResolver {
       if (seenTopLevels.has(identity.topLevel)) return;
       seenTopLevels.add(identity.topLevel);
 
-      let hasBase = true;
-      if (baseSha !== null) {
-        const res = await runGit(["-C", identity.topLevel, "cat-file", "-e", `${baseSha}^{commit}`]);
-        hasBase = res.exitCode === 0;
-      }
-
-      const id = sha256Hex(`${targetRepoId}:${identity.topLevel}`).slice(0, 24);
-      const candidate: ResolvedRepoCandidate = {
-        id,
-        label: sourceLabel,
+      results.push({
+        id: sha256Hex(`${targetRepoId}:${identity.topLevel}`).slice(0, 24),
+        label: truncateUtf8(sourceLabel, 256, "..."),
         repoId: targetRepoId,
-        hasBase,
+        hasBase: baseSha === null || (await hasCommit(identity.topLevel, baseSha)),
         localPath: identity.topLevel,
-      };
-      this.candidatePaths.set(id, candidate);
-      results.push(candidate);
+        explicit: explicitMatch,
+      });
     };
 
     // 1. Explicit host settings repoRootMap.

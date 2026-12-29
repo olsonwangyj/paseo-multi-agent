@@ -19,12 +19,10 @@ import {
   type UUID,
 } from "../shared/schemas";
 import { validateActiveHostSettings, type HostSettings } from "../shared/settings";
-import type { RepositoryResolver } from "./repositories";
-import {
-  executeResumeTransaction,
-  loadAndDecryptRevision,
-  type ResumeIntentStore,
-} from "./resume";
+import { fetchMissingBase } from "./git/fetch";
+import type { PeerCapsuleHead, TakeoverVerdict } from "./peer-presence";
+import type { RepositoryResolver, ResolvedRepoCandidate } from "./repositories";
+import { loadAndDecryptRevision, type ResumeOperationResult } from "./resume";
 import type { AgeCipher } from "./security/age";
 import type { SecretStore } from "./security/secrets";
 import type { SnapshotStore } from "./storage/store";
@@ -32,6 +30,7 @@ import type { SnapshotStore } from "./storage/store";
 export const MAX_PROCESSED_SESSIONS = 500;
 export const DEFAULT_MAX_AUTO_RESTORES_PER_POLL = 3;
 const STANDBY_INTENT_TTL_MS = 24 * 60 * 60_000;
+const MAX_FETCH_CANDIDATES = 3;
 
 export const autoResumeOutcomeSchema = z.enum([
   "restored",
@@ -213,19 +212,42 @@ export interface AutoResumeCoordinatorDeps {
   getSecretStore: () => SecretStore;
   ageCipher: AgeCipher;
   repoResolver: RepositoryResolver;
-  intentStore: ResumeIntentStore;
+  /** Runs one takeover under the session lock and supersedes this host's older agent. */
+  takeOver: (request: TakeoverRequest) => Promise<ResumeOperationResult>;
+  /** Refreshes the host directory once per poll that could restore something. */
+  refreshPeers: (paseo: PaseoApi) => Promise<void>;
+  evaluatePeer: (head: PeerCapsuleHead) => TakeoverVerdict;
+  /** True while a local agent of the session is mid-turn; taking over would fork the user's work. */
+  isSessionBusy: (sessionId: UUID) => boolean;
   createStore: () => SnapshotStore;
   listCapsules: (input: { limit?: number }) => Promise<{
     hostId: HostId;
     items: CapsuleSummaryItem[];
     warnings: string[];
+    /** `sourceServerId` by revision, for the revisions that carry one. */
+    serverIds: ReadonlyMap<Digest, string>;
   }>;
   notifications?: PluginNotifications;
   getPaseo: () => PaseoApi | undefined;
   signal: AbortSignal;
   statePath?: string;
   maxRestoresPerPoll?: number;
+  fetchBudgetMs?: number;
   now?: () => number;
+}
+
+export interface TakeoverRequest {
+  paseo: PaseoApi;
+  store: SnapshotStore;
+  sessionId: UUID;
+  rev: Digest;
+  sourceHost: HostId;
+  /** This host's newest generation when the takeover was decided; a newer one cancels it. */
+  expectedLocalGeneration: number;
+  operationId: UUID;
+  mode: ResumeMode;
+  selectedRepoCandidateId?: string;
+  intentTtlMs: number;
 }
 
 /**
@@ -240,6 +262,8 @@ export class AutoResumeCoordinator {
   private readonly maxRestoresPerPoll: number;
   private readonly now: () => number;
   private inFlightPoll: Promise<AutoResumePollResult> | null = null;
+  /** One operation ID per revision, so a retry after an unconfirmed create cannot duplicate it. */
+  private readonly operationIds = new Map<string, UUID>();
 
   constructor(deps: AutoResumeCoordinatorDeps) {
     this.deps = deps;
@@ -285,6 +309,46 @@ export class AutoResumeCoordinator {
       });
     this.inFlightPoll = run;
     return run;
+  }
+
+  /** Polls with state observed after this call, even when an older poll is still running. */
+  async pollFresh(): Promise<AutoResumePollResult> {
+    await this.inFlightPoll;
+    return this.poll();
+  }
+
+  private operationIdFor(sessionId: UUID, rev: Digest): UUID {
+    const key = `${sessionId}:${rev}`;
+    let id = this.operationIds.get(key);
+    if (!id) {
+      id = randomUUID() as UUID;
+      this.operationIds.set(key, id);
+      if (this.operationIds.size > MAX_PROCESSED_SESSIONS) {
+        this.operationIds.delete(this.operationIds.keys().next().value as string);
+      }
+    }
+    return id;
+  }
+
+  /** Returns a candidate that has the base commit, fetching it in isolation when none does. */
+  private async findRestorableRepo(
+    candidates: readonly ResolvedRepoCandidate[],
+    baseSha: string | null,
+  ): Promise<ResolvedRepoCandidate | null> {
+    const ready = candidates.find((c) => c.hasBase);
+    if (ready || baseSha === null) return ready ?? null;
+    for (const candidate of candidates.slice(0, MAX_FETCH_CANDIDATES)) {
+      if (this.deps.signal.aborted) return null;
+      const fetched = await fetchMissingBase({
+        repoPath: candidate.localPath,
+        repoId: candidate.repoId,
+        baseSha,
+        signal: this.deps.signal,
+        budgetMs: this.deps.fetchBudgetMs,
+      });
+      if (fetched) return candidate;
+    }
+    return null;
   }
 
   private async sendNotification(
@@ -391,7 +455,7 @@ export class AutoResumeCoordinator {
       return { skipped: true, skipReason: "aborted", checked: 0, actions: [] };
     }
 
-    let listed: { hostId: HostId; items: CapsuleSummaryItem[]; warnings: string[] };
+    let listed: Awaited<ReturnType<AutoResumeCoordinatorDeps["listCapsules"]>>;
     try {
       listed = await this.deps.listCapsules({ limit: 100 });
     } catch {
@@ -411,6 +475,7 @@ export class AutoResumeCoordinator {
 
     const actions: AutoResumeActionResult[] = [];
     let restoredThisPoll = 0;
+    let peersRefreshed = false;
 
     for (const item of sortedItems) {
       if (this.deps.signal.aborted) break;
@@ -527,6 +592,20 @@ export class AutoResumeCoordinator {
         continue;
       }
 
+      // A reachable peer still owns its session. Blocked items stay unrecorded and are
+      // re-evaluated on the next poll.
+      if (!peersRefreshed) {
+        peersRefreshed = true;
+        await this.deps.refreshPeers(paseo);
+      }
+      const verdict = this.deps.evaluatePeer({
+        sourceHost: peerHost,
+        sourceServerId: listed.serverIds.get(peerRev) ?? null,
+        state: item.state,
+        capturedAt: item.capturedAt,
+      });
+      if (!verdict.allowed || this.deps.isSessionBusy(item.sessionId)) continue;
+
       let decrypted;
       try {
         decrypted = await loadAndDecryptRevision({
@@ -580,8 +659,8 @@ export class AutoResumeCoordinator {
           });
           continue;
         }
-        const chosen = candidates.find((c) => c.hasBase) ?? candidates[0];
-        if (!chosen.hasBase) {
+        const chosen = await this.findRestorableRepo(candidates, capsule.code.baseSha);
+        if (!chosen) {
           const processedAt = new Date(this.now()).toISOString() as Timestamp;
           await this.stateStore.record(item.sessionId, {
             rev: peerRev,
@@ -591,7 +670,7 @@ export class AutoResumeCoordinator {
 
           const notificationStatus = await this.sendNotification(settings, {
             title: `Fetch needed to resume: ${title}`,
-            body: `Capsule from ${peerHost} requires base commit ${capsule.code.baseSha?.slice(0, 8) ?? "unknown"} not yet fetched locally. Run git fetch or resume in Capsule Sync.`,
+            body: `Capsule from ${peerHost} requires base commit ${capsule.code.baseSha?.slice(0, 8) ?? "unknown"} that could not be fetched. Run git fetch, then resume in Capsule Sync.`,
             key: `capsule-blocked:${item.sessionId}:${peerRev}`,
             open: { type: "screen", screenId: "resume", params: { host: peerHost } },
           });
@@ -609,24 +688,17 @@ export class AutoResumeCoordinator {
         selectedRepoCandidateId = chosen.id;
       }
 
-      const resumeRes = await executeResumeTransaction({
-        store,
-        secretStore: this.deps.getSecretStore(),
-        ageCipher: this.deps.ageCipher,
-        settings,
-        repoResolver: this.deps.repoResolver,
-        intentStore: this.deps.intentStore,
+      const resumeRes = await this.deps.takeOver({
         paseo,
+        store,
         sessionId: item.sessionId,
         rev: peerRev,
         sourceHost: peerHost,
-        operationId: randomUUID() as UUID,
+        expectedLocalGeneration: item.headsByHost[localHost]?.generation ?? 0,
+        operationId: this.operationIdFor(item.sessionId, peerRev),
         mode,
         selectedRepoCandidateId,
-        acknowledgeWarnings: true,
-        autoRestored: true,
         intentTtlMs: STANDBY_INTENT_TTL_MS,
-        signal: this.deps.signal,
       });
 
       if (!resumeRes.ok) {

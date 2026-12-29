@@ -30,6 +30,8 @@ export interface ProcessRunner {
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_BYTES = 1 * 1024 * 1024;
+/** Grace for pipes to close after a kill before the run is reported as timed out anyway. */
+const KILL_DRAIN_MS = 1_000;
 
 export const defaultProcessRunner: ProcessRunner = {
   run(command, args, options = {}) {
@@ -45,6 +47,7 @@ export const defaultProcessRunner: ProcessRunner = {
       let stdoutLen = 0;
       let stderrLen = 0;
       let overflowed = false;
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
 
       const child = spawn(command, [...args], {
         cwd: options.cwd,
@@ -58,8 +61,9 @@ export const defaultProcessRunner: ProcessRunner = {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (drainTimer) clearTimeout(drainTimer);
         if (options.signal) {
-          options.signal.removeEventListener("abort", onAbort);
+          options.signal.removeEventListener("abort", stopChild);
         }
         resolve(result);
       };
@@ -72,25 +76,35 @@ export const defaultProcessRunner: ProcessRunner = {
         }
       };
 
-      const onAbort = () => {
+      // A grandchild such as git-remote-https can inherit the pipes and keep `close` from firing
+      // long after its parent is dead, so a killed run settles on its own.
+      const stopChild = () => {
         timedOut = true;
         killChild();
+        drainTimer ??= setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish({
+            exitCode: null,
+            signal: "SIGKILL",
+            stdout: Buffer.concat(stdoutChunks, stdoutLen),
+            stderr: Buffer.concat(stderrChunks, stderrLen),
+            timedOut,
+          });
+        }, KILL_DRAIN_MS);
       };
 
       if (options.signal) {
         if (options.signal.aborted) {
-          onAbort();
+          stopChild();
         } else {
-          options.signal.addEventListener("abort", onAbort, { once: true });
+          options.signal.addEventListener("abort", stopChild, { once: true });
         }
       }
 
       const timer =
         timeoutMs > 0
-          ? setTimeout(() => {
-              timedOut = true;
-              killChild();
-            }, timeoutMs)
+          ? setTimeout(stopChild, timeoutMs)
           : null;
 
       child.stdout.on("data", (chunk: Buffer) => {

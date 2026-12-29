@@ -170,6 +170,16 @@ export const resumeCapsuleRpc = defineRpc({
   }),
 });
 
+export const secretsReadinessSchema = z.strictObject({
+  ready: z.boolean(),
+  storeKind: z.enum(["windows-dpapi", "macos-keychain", "memory", "unsupported"]),
+  missingSecrets: z.array(secretNameSchema),
+  signingPublicKey: z.string().nullable(),
+  signingKeyFingerprint: z.string().nullable(),
+});
+export type SecretsReadiness = z.infer<typeof secretsReadinessSchema>;
+
+/** Local-only status: serving it never touches the storage backend. */
 export const statusCapsuleRpc = defineRpc({
   name: "capsules.status",
   input: z.strictObject({}),
@@ -178,25 +188,12 @@ export const statusCapsuleRpc = defineRpc({
     hostId: hostIdSchema,
     backend: z.enum(["r2", "local-dir"]),
     queueDepth: z.number().int().min(0),
-    queueBytes: z.number().int().min(0),
     putsToday: z.number().int().min(0),
     maxDailyPuts: z.number().int().min(1),
     circuitState: z.enum(["closed", "open", "half-open"]),
-    lastSyncAt: timestampSchema.nullable(),
     lastError: capsuleErrorSchema.nullable(),
-    divergedCount: z.number().int().min(0),
-    latestPeer: z
-      .strictObject({
-        sessionId: uuidSchema,
-        rev: digestSchema,
-        sourceHost: hostIdSchema,
-        capturedAt: timestampSchema,
-        state: capsuleStateSchema,
-        badgeStatus: syncBadgeStatusSchema,
-      })
-      .nullable(),
     configIssues: z.array(z.string().max(256)),
-    secretsReady: z.boolean(),
+    secrets: secretsReadinessSchema,
   }),
 });
 
@@ -225,19 +222,5 @@ export const validateCapsuleRpc = defineRpc({
         detail: z.string().max(256),
       }),
     ),
-  }),
-});
-
-export const secretsStatusRpc = defineRpc({
-  name: "secrets.status",
-  input: z.strictObject({}),
-  output: z.strictObject({
-    storeKind: z.enum(["windows-dpapi", "macos-keychain", "memory", "unsupported"]),
-    ageIdentity: z.boolean(),
-    accessKeyId: z.boolean(),
-    secretAccessKey: z.boolean(),
-    manifestSigningKey: z.boolean(),
-    signingPublicKey: z.string().nullable(),
-    signingKeyFingerprint: z.string().nullable(),
   }),
 });

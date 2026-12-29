@@ -46,6 +46,9 @@ export interface CaptureAgentInput {
   paseo?: PaseoApi;
   timelineEntriesOverride?: readonly RawTimelineEntry[];
   cachedCapsule?: ConversationCapsule | null;
+  /** Capsule this agent was restored from, so its history survives the next handoff. */
+  inheritedCapsule?: ConversationCapsule | null;
+  sourceServerId?: string | null;
   previousManifest?: CapsuleManifest | null;
   force?: boolean;
   coalescePending?: boolean;
@@ -181,6 +184,7 @@ export async function executeCapturePipeline(
       interrupted: input.interrupted,
       code: codeMeta,
       codeBlockReason,
+      inherited: input.inheritedCapsule,
     });
   } else if (input.cachedCapsule) {
     // Always align code & codeBlockReason with the current capture so capsule.code.bundle
@@ -212,6 +216,7 @@ export async function executeCapturePipeline(
       interrupted: input.interrupted,
       code: codeMeta,
       codeBlockReason,
+      inherited: input.inheritedCapsule,
     });
   }
 
@@ -281,6 +286,7 @@ export async function executeCapturePipeline(
     version: 1,
     sessionId: input.sessionId,
     sourceHost: settings.hostId,
+    ...(input.sourceServerId ? { sourceServerId: input.sourceServerId } : {}),
     parentRev: input.parentRev,
     generation: input.generation,
     capturedAt,

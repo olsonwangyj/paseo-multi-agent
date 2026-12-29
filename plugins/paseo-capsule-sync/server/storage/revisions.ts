@@ -55,6 +55,17 @@ export class RevisionAncestryTracker {
     this.cache.set(this.cacheKey(manifest.sessionId, manifest.rev), manifest);
   }
 
+  /** Newest generation accepted from any other host; 0 when no peer has published the session. */
+  getNewestPeerGeneration(localHost: HostId, sessionId: UUID): number {
+    let newest = 0;
+    for (const [key, head] of this.acceptedHeads) {
+      if (key.endsWith(`:${sessionId}`) && key !== this.acceptedKey(localHost, sessionId)) {
+        newest = Math.max(newest, head.generation);
+      }
+    }
+    return newest;
+  }
+
   loadAcceptedHeads(
     heads: Record<string, { rev: Digest; generation: number }>,
   ): void {

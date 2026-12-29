@@ -18,6 +18,7 @@ import {
   type UUID,
 } from "../../shared/schemas";
 import { BillingCircuitBreaker, currentUtcDay } from "./circuit-breaker";
+import { KeyedMutex } from "../mutex";
 import type { RevisionAncestryTracker, TrustedSigningKeys } from "./revisions";
 import { RetryableStorageError } from "./s3";
 import { ConflictError, type SnapshotStore } from "./store";
@@ -73,7 +74,7 @@ export interface EnqueuePayload {
   bundleCiphertext: Uint8Array | null;
   /**
    * When true, replaces earlier unblocked `phase === "blobs"` entries for the same
-   * `(sourceHost, sessionId)` so offline/intermittent sessions keep only their latest snapshot.
+   * `(sourceHost, sessionId)`, except one that is uploading right now, so offline/intermittent sessions keep only their latest snapshot.
    */
   coalescePending?: boolean;
 }
@@ -130,7 +131,9 @@ export class PersistentUploadQueue {
   private writeLock: Promise<void> = Promise.resolve();
   private inFlightDrain: Promise<DrainResult> | null = null;
   private lastError: CapsuleErrorPayload | null = null;
-  private lastSyncAt: string | null = null;
+  /** Entry whose upload is running. Its revision may already be public, so it is never coalesced. */
+  private inFlightEntryId: string | null = null;
+  private readonly sessionLocks = new KeyedMutex();
 
   constructor(options: PersistentUploadQueueOptions) {
     const defaults = defaultQueuePaths();
@@ -168,6 +171,15 @@ export class PersistentUploadQueue {
     } finally {
       release();
     }
+  }
+
+  /**
+   * Serializes parent selection + enqueue, upload claims, and takeovers for one session.
+   * Never acquire it from an `agent.open.before` handler: a takeover holds it while creating
+   * the agent whose open it would then be waiting for.
+   */
+  withSessionLock<T>(sessionId: UUID, fn: () => Promise<T>): Promise<T> {
+    return this.sessionLocks.run(sessionId, fn);
   }
 
   private blobFileName(kind: BlobKind, sha256: Digest): string {
@@ -318,8 +330,8 @@ export class PersistentUploadQueue {
   }
 
   /**
-   * Returns the latest non-coalescable parent head (an entry already past `blobs` phase,
-   * or the last acknowledged remote head) so coalescing unpublished `blobs` entries never
+   * Returns the latest non-coalescable parent head (an entry already past `blobs` phase or
+   * currently uploading, or the last acknowledged remote head) so coalescing unpublished `blobs` entries never
    * creates a dangling `parentRev`.
    */
   getStableParentHead(
@@ -328,12 +340,26 @@ export class PersistentUploadQueue {
   ): { rev: Digest; generation: number } | null {
     for (let i = this.journal.entries.length - 1; i >= 0; i -= 1) {
       const e = this.journal.entries[i];
-      if (!e.blocked && e.phase !== "blobs" && e.sourceHost === hostId && e.sessionId === sessionId) {
+      if (
+        !e.blocked &&
+        !this.isCoalescable(e) &&
+        e.sourceHost === hostId &&
+        e.sessionId === sessionId
+      ) {
         return { rev: e.manifest.rev, generation: e.manifest.generation };
       }
     }
     const ack = this.getAcknowledgedHead(hostId, sessionId);
     return ack ? { rev: ack.rev, generation: ack.generation } : null;
+  }
+
+  private isCoalescable(entry: QueueEntry): boolean {
+    return entry.phase === "blobs" && entry.id !== this.inFlightEntryId;
+  }
+
+  /** True while any checkpoint of the session, including a blocked one, is not published. */
+  hasUnsentEntries(sessionId: UUID): boolean {
+    return this.journal.entries.some((e) => e.sessionId === sessionId);
   }
 
   getLatestQueuedManifest(hostId: HostId, sessionId: UUID): CapsuleManifest | null {
@@ -346,16 +372,8 @@ export class PersistentUploadQueue {
     return null;
   }
 
-  getStatus(): {
-    depth: number;
-    lastError: CapsuleErrorPayload | null;
-    lastSyncAt: string | null;
-  } {
-    return {
-      depth: this.journal.entries.length,
-      lastError: this.lastError,
-      lastSyncAt: this.lastSyncAt,
-    };
+  getStatus(): { depth: number; lastError: CapsuleErrorPayload | null } {
+    return { depth: this.journal.entries.length, lastError: this.lastError };
   }
 
   async enqueue(payload: EnqueuePayload): Promise<QueueEntry> {
@@ -427,7 +445,7 @@ export class PersistentUploadQueue {
           (e) =>
             !(
               !e.blocked &&
-              e.phase === "blobs" &&
+              this.isCoalescable(e) &&
               e.sourceHost === manifest.sourceHost &&
               e.sessionId === manifest.sessionId
             ),
@@ -490,30 +508,45 @@ export class PersistentUploadQueue {
     let drainError: CapsuleErrorPayload | null = null;
 
     const blockedSessions = new Set<string>();
-    const entryIds = this.journal.entries
-      .filter((e) => !e.blocked && (!options?.sessionId || e.sessionId === options.sessionId))
-      .map((e) => e.id);
+    const visited = new Set<string>();
 
-    for (const entryId of entryIds) {
-      if (options?.signal?.aborted) break;
+    while (!options?.signal?.aborted) {
+      // Picked live, not from a snapshot: a capture that lands during this drain joins it, and it
+      // may just have replaced the entry this loop was about to upload.
+      const queued = this.journal.entries.find(
+        (e) =>
+          !e.blocked &&
+          !visited.has(e.id) &&
+          !blockedSessions.has(e.sessionId) &&
+          (!options?.sessionId || e.sessionId === options.sessionId),
+      );
+      if (!queued) break;
+      const entryId = queued.id;
+      visited.add(entryId);
 
-      const entry = this.journal.entries.find((e) => e.id === entryId);
-      if (!entry || entry.blocked) continue;
-      if (blockedSessions.has(entry.sessionId)) continue;
-
-      if (!options?.force && Date.parse(entry.nextAttemptAt) > this.now()) {
-        blockedSessions.add(entry.sessionId);
+      if (!options?.force && Date.parse(queued.nextAttemptAt) > this.now()) {
+        blockedSessions.add(queued.sessionId);
         continue;
       }
+
+      // Claim under the session lock: a capture that already chose its parent finishes enqueueing
+      // first and may coalesce this entry away; later captures chain onto the claimed revision.
+      const entry = await this.withSessionLock(queued.sessionId, async () => {
+        const current = this.journal.entries.find((e) => e.id === entryId && !e.blocked);
+        if (current) this.inFlightEntryId = current.id;
+        return current;
+      });
+      if (!entry) continue;
 
       attempted += 1;
       try {
         await this.publishEntry(store, entry, options);
+        this.inFlightEntryId = null;
         published += 1;
         this.breaker.recordSuccess();
-        this.lastSyncAt = new Date(this.now()).toISOString();
         this.lastError = null;
       } catch (err) {
+        this.inFlightEntryId = null;
         const payload = toErrorPayload(err);
         drainError = payload;
         this.lastError = payload;
