@@ -12,7 +12,11 @@ import {
   type MinTier,
   type RoleConfig,
 } from "../shared/settings";
-import { ModelPicker } from "./model-picker";
+import {
+  InlineThinkingPicker,
+  ModelPicker,
+  thinkingLabel,
+} from "./model-picker";
 import { ActionChip, QuotaBadge } from "./settings-controls";
 import { getRole, upsertRole } from "./settings-draft";
 
@@ -97,13 +101,26 @@ export function RoleEditor({
   onSelectRole,
 }: RoleSectionProps & { onSelectRole: (roleId: string) => void }) {
   const [picking, setPicking] = useState(false);
+  const [editingThinkingKey, setEditingThinkingKey] = useState<string | null>(null);
   useEffect(() => {
     setPicking(false);
+    setEditingThinkingKey(null);
   }, [roleId]);
 
   const role = getRole(roles, roleId);
   const setPins = (pins: RoleConfig["pins"]) =>
     onChangeRoles(upsertRole(roles, { ...role, pins }));
+
+  const setPinThinking = (index: number, thinkingOptionId: string | undefined) => {
+    setPins(
+      role.pins.map((pin, i) => {
+        if (i !== index) return pin;
+        const { thinkingOptionId: _prev, ...rest } = pin;
+        return thinkingOptionId ? { ...rest, thinkingOptionId } : rest;
+      }),
+    );
+    setEditingThinkingKey(null);
+  };
 
   const movePin = (index: number, delta: -1 | 1) => {
     const pins = [...role.pins];
@@ -143,49 +160,72 @@ export function RoleEditor({
       {role.pins.map((pin, idx) => {
         const key = refKey(pin);
         const model = catalog?.models.find((m) => refKey(m) === key);
+        const hasThinking = Boolean(model && model.thinkingOptions.length > 0);
         const details = [
-          pin.thinkingOptionId,
+          !hasThinking ? pin.thinkingOptionId : undefined,
           pin.minTier ? `min ${pin.minTier}` : undefined,
           catalog && !model ? "unavailable" : undefined,
         ].filter(Boolean);
         return (
-          <View
-            key={key}
-            style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}
-          >
-            <Text
-              style={{
-                color:
-                  catalog && !model
-                    ? theme.colors.statusWarning
-                    : theme.colors.foreground,
-                fontSize: sm,
-                flexGrow: 1,
-                flexShrink: 1,
-              }}
+          <View key={key} style={{ gap: 6 }}>
+            <View
+              style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}
             >
-              {[`${idx + 1}. ${key}`, ...details].join(" · ")}
-            </Text>
-            {model ? (
-              <QuotaBadge tier={model.tier} headroomPct={model.headroomPct} theme={theme} />
+              <Text
+                style={{
+                  color:
+                    catalog && !model
+                      ? theme.colors.statusWarning
+                      : theme.colors.foreground,
+                  fontSize: sm,
+                  flexGrow: 1,
+                  flexShrink: 1,
+                }}
+              >
+                {[`${idx + 1}. ${key}`, ...details].join(" · ")}
+              </Text>
+              {model ? (
+                <QuotaBadge tier={model.tier} headroomPct={model.headroomPct} theme={theme} />
+              ) : null}
+              {hasThinking ? (
+                <ActionChip
+                  label={thinkingLabel(model, pin.thinkingOptionId)}
+                  theme={theme}
+                  active={editingThinkingKey === key}
+                  onPress={() =>
+                    setEditingThinkingKey((cur) => (cur === key ? null : key))
+                  }
+                />
+              ) : null}
+              <ActionChip
+                label="Up"
+                theme={theme}
+                disabled={idx === 0}
+                onPress={() => movePin(idx, -1)}
+              />
+              <ActionChip
+                label="Down"
+                theme={theme}
+                disabled={idx === role.pins.length - 1}
+                onPress={() => movePin(idx, 1)}
+              />
+              <ActionChip
+                label="Remove"
+                theme={theme}
+                onPress={() => {
+                  if (editingThinkingKey === key) setEditingThinkingKey(null);
+                  setPins(role.pins.filter((_, i) => i !== idx));
+                }}
+              />
+            </View>
+            {hasThinking && model && editingThinkingKey === key ? (
+              <InlineThinkingPicker
+                model={model}
+                value={pin.thinkingOptionId}
+                theme={theme}
+                onSelect={(thinkingOptionId) => setPinThinking(idx, thinkingOptionId)}
+              />
             ) : null}
-            <ActionChip
-              label="Up"
-              theme={theme}
-              disabled={idx === 0}
-              onPress={() => movePin(idx, -1)}
-            />
-            <ActionChip
-              label="Down"
-              theme={theme}
-              disabled={idx === role.pins.length - 1}
-              onPress={() => movePin(idx, 1)}
-            />
-            <ActionChip
-              label="Remove"
-              theme={theme}
-              onPress={() => setPins(role.pins.filter((_, i) => i !== idx))}
-            />
           </View>
         );
       })}

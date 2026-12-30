@@ -25,7 +25,12 @@ import {
   type GuardRuleMode,
   type OrchestratorSettings,
 } from "../shared/settings";
-import { ModelPicker } from "./model-picker";
+import {
+  defaultThinkingForModel,
+  InlineThinkingPicker,
+  ModelPicker,
+  thinkingLabel,
+} from "./model-picker";
 import { ExclusionEditor, RoleEditor, RoleLimitsEditor } from "./role-editor";
 import { ActionChip } from "./settings-controls";
 import {
@@ -107,11 +112,23 @@ function PanelEditor({
   onChange: (panel: Council["panel"]) => void;
 }) {
   const [picking, setPicking] = useState(false);
+  const [editingThinkingKey, setEditingThinkingKey] = useState<string | null>(null);
   const sm = theme.fontSize?.sm ?? 12;
   const models = catalog?.models ?? [];
   const members = panel.mode === "manual" ? panel.members : [];
   const setMembers = (next: typeof members) =>
     onChange({ mode: "manual", members: next });
+
+  const setMemberThinking = (index: number, thinkingOptionId: string | undefined) => {
+    setMembers(
+      members.map((member, i) => {
+        if (i !== index) return member;
+        const { thinkingOptionId: _prev, ...rest } = member;
+        return thinkingOptionId ? { ...rest, thinkingOptionId } : rest;
+      }),
+    );
+    setEditingThinkingKey(null);
+  };
 
   return (
     <>
@@ -126,43 +143,83 @@ function PanelEditor({
           mode === "auto"
             ? onChange({ mode: "auto" })
             : setMembers(
-                models.slice(0, 2).map(({ provider, model }) => ({ provider, model })),
+                models.slice(0, 2).map((m) => {
+                  const thinkingOptionId = defaultThinkingForModel(m);
+                  return {
+                    provider: m.provider,
+                    model: m.model,
+                    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+                  };
+                }),
               )
         }
       />
       {panel.mode === "manual" ? (
         <View style={{ padding: 12, gap: 6 }}>
-          {members.map((m) => {
+          {members.map((m, idx) => {
             const key = canonicalModelKey(m.provider, m.model);
-            const missing =
-              catalog !== undefined &&
-              !models.some((c) => canonicalModelKey(c.provider, c.model) === key);
+            const discovered = models.find(
+              (c) => canonicalModelKey(c.provider, c.model) === key,
+            );
+            const missing = catalog !== undefined && !discovered;
+            const hasThinking = Boolean(
+              discovered && discovered.thinkingOptions.length > 0,
+            );
             return (
-              <View
-                key={key}
-                style={{
-                  flexDirection: "row",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 8,
-                }}
-              >
-                <Text
+              <View key={key} style={{ gap: 6 }}>
+                <View
                   style={{
-                    color: missing ? theme.colors.statusWarning : theme.colors.foreground,
-                    fontSize: sm,
-                    flexShrink: 1,
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    gap: 6,
                   }}
                 >
-                  {[key, m.thinkingOptionId, missing ? "unavailable" : undefined]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </Text>
-                <ActionChip
-                  label="Remove"
-                  theme={theme}
-                  onPress={() => setMembers(members.filter((other) => other !== m))}
-                />
+                  <Text
+                    style={{
+                      color: missing ? theme.colors.statusWarning : theme.colors.foreground,
+                      fontSize: sm,
+                      flexGrow: 1,
+                      flexShrink: 1,
+                    }}
+                  >
+                    {[
+                      key,
+                      !hasThinking ? m.thinkingOptionId : undefined,
+                      missing ? "unavailable" : undefined,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </Text>
+                  {hasThinking ? (
+                    <ActionChip
+                      label={thinkingLabel(discovered, m.thinkingOptionId)}
+                      theme={theme}
+                      active={editingThinkingKey === key}
+                      onPress={() =>
+                        setEditingThinkingKey((cur) => (cur === key ? null : key))
+                      }
+                    />
+                  ) : null}
+                  <ActionChip
+                    label="Remove"
+                    theme={theme}
+                    onPress={() => {
+                      if (editingThinkingKey === key) setEditingThinkingKey(null);
+                      setMembers(members.filter((other) => other !== m));
+                    }}
+                  />
+                </View>
+                {hasThinking && discovered && editingThinkingKey === key ? (
+                  <InlineThinkingPicker
+                    model={discovered}
+                    value={m.thinkingOptionId}
+                    theme={theme}
+                    onSelect={(thinkingOptionId) =>
+                      setMemberThinking(idx, thinkingOptionId)
+                    }
+                  />
+                ) : null}
               </View>
             );
           })}

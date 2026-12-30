@@ -20,6 +20,56 @@ export interface ModelPickerProps {
   onSelect: (pick: ModelPick) => void;
 }
 
+export function defaultThinkingForModel(
+  model: DiscoveredModel,
+): string | undefined {
+  if (model.thinkingOptions.some((opt) => opt.id === "medium")) {
+    return "medium";
+  }
+  return model.defaultThinkingOptionId;
+}
+
+export function thinkingLabel(
+  model: DiscoveredModel | undefined,
+  thinkingOptionId: string | undefined,
+): string {
+  if (!thinkingOptionId) return "default";
+  const match = model?.thinkingOptions.find((opt) => opt.id === thinkingOptionId);
+  return match ? match.label.toLowerCase() : thinkingOptionId;
+}
+
+export function InlineThinkingPicker({
+  model,
+  value,
+  theme,
+  onSelect,
+}: {
+  model: DiscoveredModel;
+  value: string | undefined;
+  theme: PluginHostProps["theme"];
+  onSelect: (thinkingOptionId: string | undefined) => void;
+}) {
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingLeft: 12 }}>
+      <ActionChip
+        label="Default"
+        theme={theme}
+        active={value === undefined}
+        onPress={() => onSelect(undefined)}
+      />
+      {model.thinkingOptions.map((opt) => (
+        <ActionChip
+          key={opt.id}
+          label={opt.label}
+          theme={theme}
+          active={value === opt.id}
+          onPress={() => onSelect(opt.id)}
+        />
+      ))}
+    </View>
+  );
+}
+
 export function ModelPicker({
   catalog,
   theme,
@@ -29,10 +79,6 @@ export function ModelPicker({
   onSelect,
 }: ModelPickerProps) {
   const [query, setQuery] = useState("");
-  const [pendingModel, setPendingModel] = useState<DiscoveredModel | null>(null);
-  const [selectedThinking, setSelectedThinking] = useState<string | undefined>(
-    undefined,
-  );
 
   const selectedSet = useMemo(() => new Set(selectedKeys), [selectedKeys]);
   const sm = theme.fontSize?.sm ?? 12;
@@ -91,64 +137,6 @@ export function ModelPicker({
         </Text>
       ) : null}
 
-      {pendingModel && allowThinkingOption ? (
-        <View
-          style={{
-            padding: 10,
-            borderRadius: 6,
-            borderWidth: 1,
-            borderColor: theme.colors.accent,
-            backgroundColor: theme.colors.surface1,
-            gap: 8,
-          }}
-        >
-          <Text style={{ color: theme.colors.foreground, fontSize: sm, fontWeight: "600" }}>
-            {pendingModel.provider}/{pendingModel.model}
-          </Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            <ActionChip
-              label="Default"
-              theme={theme}
-              active={selectedThinking === undefined}
-              onPress={() => setSelectedThinking(undefined)}
-            />
-            {pendingModel.thinkingOptions.map((opt) => (
-              <ActionChip
-                key={opt.id}
-                label={opt.label}
-                theme={theme}
-                active={selectedThinking === opt.id}
-                onPress={() => setSelectedThinking(opt.id)}
-              />
-            ))}
-          </View>
-          <View style={{ flexDirection: "row", gap: 8 }}>
-            <ActionChip
-              label="Add"
-              theme={theme}
-              active
-              onPress={() => {
-                onSelect({
-                  provider: pendingModel.provider,
-                  model: pendingModel.model,
-                  ...(selectedThinking ? { thinkingOptionId: selectedThinking } : {}),
-                });
-                setPendingModel(null);
-                setSelectedThinking(undefined);
-              }}
-            />
-            <ActionChip
-              label="Cancel"
-              theme={theme}
-              onPress={() => {
-                setPendingModel(null);
-                setSelectedThinking(undefined);
-              }}
-            />
-          </View>
-        </View>
-      ) : null}
-
       {totalMatching > filteredModels.length ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: sm }}>
           First {filteredModels.length} of {totalMatching}
@@ -170,12 +158,14 @@ export function ModelPicker({
                 accessibilityRole="button"
                 disabled={alreadySelected}
                 onPress={() => {
-                  if (allowThinkingOption && m.thinkingOptions.length > 0) {
-                    setPendingModel(m);
-                    setSelectedThinking(m.defaultThinkingOptionId);
-                  } else {
-                    onSelect({ provider: m.provider, model: m.model });
-                  }
+                  const thinkingOptionId = allowThinkingOption
+                    ? defaultThinkingForModel(m)
+                    : undefined;
+                  onSelect({
+                    provider: m.provider,
+                    model: m.model,
+                    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+                  });
                 }}
                 style={{
                   flexDirection: "row",
